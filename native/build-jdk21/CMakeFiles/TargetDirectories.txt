@@ -1,2 +1,0 @@
-/home/isaac/Development/Natsuyume/NatsuyumeEngine-Kotlin/native/build-jdk21/CMakeFiles/edit_cache.dir
-/home/isaac/Development/Natsuyume/NatsuyumeEngine-Kotlin/native/build-jdk21/CMakeFiles/rebuild_cache.dir
