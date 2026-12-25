@@ -51,15 +51,22 @@ NatsuyumeEngine-Kotlin/
 ### Native (`native/`)
 
 - CMake-built C++17 JNI shared library (`libnatsuyume_jni.so`) exposing only `JNI_OnLoad` and registering native methods explicitly via `RegisterNatives` (`JNI_VERSION_1_6`).
-- Performs synchronous bootstrap calls only: `mpv_client_api_version()`, read-only `setlocale(LC_NUMERIC, nullptr)`, `mpv_create()`, `mpv_set_property_string()`, `mpv_initialize()`, `mpv_terminate_destroy()`, and `mpv_error_string()`.
+- Performs synchronous bootstrap calls only: `mpv_client_api_version()`, read-only `setlocale(LC_NUMERIC, nullptr)`, `mpv_create()`, `mpv_set_option_string()`, `mpv_initialize()`, `mpv_terminate_destroy()`, and `mpv_error_string()`.
+- `nativeCreate([I)J` writes an explicit status code (`CREATE_OK`, `CREATE_ERROR_LOCALE`, `CREATE_ERROR_MPV_NULL`, or `CREATE_ERROR_INVALID_ARG`) into the caller-supplied output array so Kotlin can distinguish incompatible `LC_NUMERIC` from `mpv_create()` returning `NULL`.
+- `toFnPtr()` enforces `static_assert(sizeof(Fn) == sizeof(void*))` so the function-pointer-to-`void*` assumption for JNI `RegisterNatives` is checked at compile time.
 - Zero native threads, zero callbacks across JNI, zero retained Kotlin references, and zero global mutable state.
 
 ## Host Locale Contract (`LC_NUMERIC`)
 
-`libmpv` requires the process-global C `LC_NUMERIC` locale category to be `"C"` (or `"POSIX"`). On Linux, OpenJDK initializes native `LC_NUMERIC` from the host environment (e.g., `en_US.UTF-8`), and empirical verification on `libmpv` 2.6.0 (`mpv` v0.42.0) confirmed that thread-local `newlocale()`/`uselocale()` does **not** satisfy `mpv_create()`.
+`libmpv` requires the process-global C `LC_NUMERIC` locale category to be `"C"` (or `"POSIX"`). On Linux, OpenJDK initializes native `LC_NUMERIC` from the host environment (e.g., `en_US.UTF-8`). Empirical reinvestigation on `libmpv` 2.6.0 (`mpv` v0.42.0) confirmed that:
+
+- With global `LC_NUMERIC=en_US.UTF-8` and thread-local `newlocale(LC_NUMERIC_MASK, "C", 0)` + `uselocale()`, `std::setlocale(LC_NUMERIC, nullptr)` still reports `en_US.UTF-8` and `mpv_create()` still prints `Non-C locale detected. This is not supported.` and returns `NULL`.
+- `libmpv.so.2.6.0` imports both `setlocale@GLIBC_2.2.5` and `pthread_create@GLIBC_2.34`; worker threads created internally by `libmpv` inherit the process-global locale rather than a caller's thread-local `uselocale()`.
+
+Accordingly, the host/launcher locale contract is retained as an **accepted architectural restriction**:
 
 - `natsuyume_jni` **never** calls `setlocale()` to mutate process-wide locale state.
-- Before calling `mpv_create()`, both Kotlin (`JvmMpvBootstrapSession`) and C++ (`nativeCreate`) perform a read-only `LC_NUMERIC` check and reject any locale other than `"C"` or `"POSIX"`.
+- Before calling `mpv_create()`, `nativeCreate` performs a read-only `LC_NUMERIC` check and rejects any locale other than `"C"` or `"POSIX"` with `CREATE_ERROR_LOCALE` (without invoking `mpv_create()`).
 - Incompatible locales return `EngineError.Initialization` explaining that the host process must be launched with `LC_NUMERIC=C`.
 - Launching with `LC_NUMERIC=C` preserves Java's `Locale.getDefault()` (e.g., `en_US`).
 
@@ -70,15 +77,15 @@ NatsuyumeEngine-Kotlin/
 
 ## Backend Ownership & Error Mapping
 
-- Public `NatsuyumeEngine(config)` constructs one `LibmpvBackendResource` via `createDefaultEngineResources(config)`. Native loading is deferred to `initialize()`, never performed during construction.
+- Public `NatsuyumeEngine(config)` constructs one `LibmpvBackendResource` via `createDefaultEngineResources(config)`. Native loading is deferred to `initialize()`, never performed during construction, and `LibmpvBackendResource.initialize()` checks the released state before calling `session.load()`.
 - Each `NatsuyumeEngine` instance owns its own independent `mpv_handle*`; there is no singleton/global handle.
 - `EngineConfig.initialVolume` (`0.0..1.0`) is converted to libmpv's `0..100` scale using locale-independent ASCII decimal formatting.
-- Only minimal audio-only bootstrap options are applied (`vo=null`, `vid=no`, `audio-display=no`, `volume=<0..100>`). Playback-behavior options (`keep-open`, `gapless-audio`, `hr-seek`, `audio-stream-silence`) are deferred.
+- Only minimal audio-only bootstrap options are applied via `mpv_set_option_string()` before `mpv_initialize()` (`vo=null`, `vid=no`, `audio-display=no`, `volume=<0..100>`). Playback-behavior options (`keep-open`, `gapless-audio`, `hr-seek`, `audio-stream-silence`) are deferred.
 - Error mapping:
   - Library loading failure → `EngineError.Platform`
-  - Incompatible `LC_NUMERIC` or `mpv_create()` returning `NULL` → `EngineError.Initialization`
-  - Option validation failure → `EngineError.InvalidArgument`
-  - Option setting or `mpv_initialize()` failure → `EngineError.Backend` (preserving exact `mpv_error` code and `mpv_error_string`)
+  - Incompatible `LC_NUMERIC` (`CREATE_ERROR_LOCALE`) or `mpv_create()` returning `NULL` (`CREATE_ERROR_MPV_NULL`) → `EngineError.Initialization`
+  - Option validation or invalid status output buffer (`CREATE_ERROR_INVALID_ARG`) → `EngineError.InvalidArgument`
+  - `mpv_set_option_string()` or `mpv_initialize()` failure → `EngineError.Backend` (preserving exact `mpv_error` code and `mpv_error_string`)
   - `mpv_terminate_destroy()` returns `void`; no fabricated teardown error code
   - Unexpected JNI/JVM exceptions propagate under M2's lifecycle precedence rules
 

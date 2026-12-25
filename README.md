@@ -21,12 +21,12 @@ Kotlin-first rewrite of **NatsuyumeEngine**, the local-first audio engine for Na
   - Public `NatsuyumeEngine(config)` constructs one `LibmpvBackendResource` via `createDefaultEngineResources(config)` without eagerly loading native code.
   - `commonMain/internal/`: `MpvBootstrapSession`, `LibmpvBackendResource`, locale-independent `formatMpvVolume()`, strict ASCII validation (`validateAsciiOptionString()`), and `isCompatibleLcNumeric()`. No raw native pointers escape into `commonMain` or public APIs.
   - `jvmMain/internal/`: `MpvNativeBridge` (`System.loadLibrary("natsuyume_jni")`) and `JvmMpvBootstrapSession` owning at most one private `mpv_handle*` cleared before `mpv_terminate_destroy()`.
-  - `native/`: CMake-built C++17 shared library (`libnatsuyume_jni.so`) exposing only `JNI_OnLoad`, using `RegisterNatives` (`JNI_VERSION_1_6`) with `javap`-verified descriptors, `PkgConfig` (`mpv`), zero native threads, zero callbacks, and **no `setlocale()` mutation**.
-  - **Host locale requirement:** On Linux JVM, the host process must launch with `LC_NUMERIC=C` (or `POSIX`). Incompatible locales return `EngineError.Initialization`. Setting `LC_NUMERIC=C` preserves Java's `Locale.getDefault()`.
-  - Bootstrap options: `vo=null`, `vid=no`, `audio-display=no`, and `volume=<0..100>` converted from `EngineConfig.initialVolume`.
+  - `native/`: CMake-built C++17 shared library (`libnatsuyume_jni.so`) exposing only `JNI_OnLoad`, using `RegisterNatives` (`JNI_VERSION_1_6`) with `javap`-verified descriptors, `static_assert(sizeof(Fn) == sizeof(void*))` in `toFnPtr()`, `PkgConfig` (`mpv`), `mpv_set_option_string()`, atomic `nativeCreate([I)J` failure-status reporting (`CREATE_OK`, `CREATE_ERROR_LOCALE`, `CREATE_ERROR_MPV_NULL`, `CREATE_ERROR_INVALID_ARG`), zero native threads, zero callbacks, and **no `setlocale()` mutation**.
+  - **Host locale requirement (accepted architectural restriction):** On Linux JVM, the host process must launch with `LC_NUMERIC=C` (or `POSIX`). Thread-local `newlocale()`/`uselocale()` does not satisfy `libmpv` 2.6.0 (`mpv_create()` still fails and `libmpv` creates background threads via `pthread_create`). Incompatible locales return `EngineError.Initialization`. Setting `LC_NUMERIC=C` preserves Java's `Locale.getDefault()`.
+  - Bootstrap options (set via `mpv_set_option_string()` before `mpv_initialize()`): `vo=null`, `vid=no`, `audio-display=no`, and `volume=<0..100>` converted from `EngineConfig.initialVolume`.
 - **Verification & status:** **Implemented & Verified on Linux JVM** (JDK 21, Gradle 8.13, CMake 4.5.2, `libmpv` 2.6.0 / `mpv` v0.42.0) — **not yet marked Stable**:
-  - `./gradlew check`: **46/46** passed (36 M0–M2 regression tests + 10 M3 backend unit tests; 0 skipped).
-  - `./gradlew nativeIntegrationTest`: **7/7** passed against real `libnatsuyume_jni.so` and `libmpv` (0 skipped).
+  - `./gradlew check`: **47/47** passed (36 M0–M2 regression tests + 11 M3 backend unit tests; 0 skipped).
+  - `./gradlew nativeIntegrationTest`: **8/8** passed against real `libnatsuyume_jni.so` and `libmpv` (0 skipped).
   - Android API 25 runtime compatibility remains **unverified** (no Android NDK or `androidTarget()` configured).
   - Playback commands, queues, event processing, StateFlow/SharedFlow, library scanning, SQLite, TagLib, persistence, and UI are **not implemented** (deferred to later milestones).
 

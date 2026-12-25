@@ -10,6 +10,11 @@ namespace {
 
 constexpr const char* kBridgeClassName = "com/natsuyume/engine/internal/MpvNativeBridge";
 
+constexpr jint kCreateOk = 0;
+constexpr jint kCreateErrorLocale = -1;
+constexpr jint kCreateErrorMpvNull = -2;
+constexpr jint kCreateErrorInvalidArg = -3;
+
 class ScopedUtfChars {
 public:
     ScopedUtfChars(JNIEnv* env, jstring str)
@@ -82,20 +87,41 @@ jstring JNICALL nativeGetLcNumeric(JNIEnv* env, jclass) {
     return env->NewStringUTF(current);
 }
 
-jlong JNICALL nativeCreate(JNIEnv*, jclass) {
+bool writeCreateStatus(JNIEnv* env, jintArray outStatus, jint status) {
+    if (outStatus == nullptr || env->GetArrayLength(outStatus) < 1) {
+        return false;
+    }
+    env->SetIntArrayRegion(outStatus, 0, 1, &status);
+    return !env->ExceptionCheck();
+}
+
+jlong JNICALL nativeCreate(JNIEnv* env, jclass, jintArray outStatus) {
+    if (outStatus == nullptr || env->GetArrayLength(outStatus) < 1) {
+        return 0;
+    }
+
     // Defense in depth: verify LC_NUMERIC is C/POSIX without mutating global locale.
     const char* current = std::setlocale(LC_NUMERIC, nullptr);
     if (!isCompatibleLcNumeric(current)) {
+        writeCreateStatus(env, outStatus, kCreateErrorLocale);
         return 0;
     }
+
     mpv_handle* ctx = mpv_create();
     if (ctx == nullptr) {
+        writeCreateStatus(env, outStatus, kCreateErrorMpvNull);
         return 0;
     }
+
+    if (!writeCreateStatus(env, outStatus, kCreateOk)) {
+        mpv_terminate_destroy(ctx);
+        return 0;
+    }
+
     return static_cast<jlong>(reinterpret_cast<uintptr_t>(ctx));
 }
 
-jint JNICALL nativeSetPropertyString(
+jint JNICALL nativeSetOptionString(
     JNIEnv* env,
     jclass,
     jlong rawHandle,
@@ -125,7 +151,7 @@ jint JNICALL nativeSetPropertyString(
         return MPV_ERROR_INVALID_PARAMETER;
     }
 
-    return static_cast<jint>(mpv_set_property_string(ctx, name.get(), value.get()));
+    return static_cast<jint>(mpv_set_option_string(ctx, name.get(), value.get()));
 }
 
 jint JNICALL nativeInitialize(JNIEnv*, jclass, jlong rawHandle) {
@@ -152,6 +178,10 @@ jstring JNICALL nativeErrorString(JNIEnv* env, jclass, jint code) {
 template <typename Fn>
 void* toFnPtr(Fn fn) {
     static_assert(std::is_pointer_v<Fn>, "Expected function pointer");
+    static_assert(
+        sizeof(Fn) == sizeof(void*),
+        "Function pointer size must match object pointer size for JNI RegisterNatives"
+    );
     void* ptr = nullptr;
     std::memcpy(&ptr, &fn, sizeof(ptr));
     return ptr;
@@ -184,13 +214,13 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
         },
         {
             const_cast<char*>("nativeCreate$natsuyume_engine"),
-            const_cast<char*>("()J"),
+            const_cast<char*>("([I)J"),
             toFnPtr(&nativeCreate),
         },
         {
-            const_cast<char*>("nativeSetPropertyString$natsuyume_engine"),
+            const_cast<char*>("nativeSetOptionString$natsuyume_engine"),
             const_cast<char*>("(JLjava/lang/String;Ljava/lang/String;)I"),
-            toFnPtr(&nativeSetPropertyString),
+            toFnPtr(&nativeSetOptionString),
         },
         {
             const_cast<char*>("nativeInitialize$natsuyume_engine"),

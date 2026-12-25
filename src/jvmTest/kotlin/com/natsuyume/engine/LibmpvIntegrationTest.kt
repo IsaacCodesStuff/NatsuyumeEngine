@@ -4,6 +4,7 @@ import com.natsuyume.engine.error.EngineError
 import com.natsuyume.engine.error.EngineResult
 import com.natsuyume.engine.internal.LibmpvBackendResource
 import com.natsuyume.engine.internal.JvmMpvBootstrapSession
+import com.natsuyume.engine.internal.MpvBootstrapSession
 import com.natsuyume.engine.internal.MpvNativeBridge
 import com.natsuyume.engine.logging.EngineLogger
 import com.natsuyume.engine.logging.LogLevel
@@ -14,6 +15,8 @@ import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -151,12 +154,87 @@ class LibmpvIntegrationTest {
 
         val failure = assertIs<EngineResult.Failure>(engine.initialize())
         val backendError = assertIs<EngineError.Backend>(failure.error)
-        assertTrue(backendError.code != null && backendError.code < 0)
-        assertEquals("setOption:natsuyume-nonexistent-option", backendError.operation)
+        assertEquals(-5, backendError.code, "Expected MPV_ERROR_OPTION_NOT_FOUND (-5), got ${backendError.code}: ${backendError.message}")
+        assertEquals("mpv_set_option_string:natsuyume-nonexistent-option", backendError.operation)
         assertIs<EngineLifecycleState.Failed>(engine.lifecycleState)
 
         assertEquals(EngineResult.Success(Unit), engine.shutdown())
         assertEquals(EngineLifecycleState.Shutdown, engine.lifecycleState)
+    }
+
+    @Test
+    fun concurrentShutdownDuringActiveBackendInitializeWaitsAndDestroysOnceWithoutOverlap() {
+        val delegate = JvmMpvBootstrapSession()
+        val initEntered = CountDownLatch(1)
+        val allowInitProceed = CountDownLatch(1)
+        val shutdownWaiting = CountDownLatch(1)
+        val shutdownReturned = CountDownLatch(1)
+        val inInitialize = AtomicBoolean(false)
+        val overlapDetected = AtomicBoolean(false)
+        val destroyCount = AtomicInteger(0)
+
+        val trackedSession = object : MpvBootstrapSession {
+            override fun load(): EngineResult<Unit> = delegate.load()
+            override fun create(): EngineResult<Unit> = delegate.create()
+            override fun setOption(name: String, value: String): EngineResult<Unit> =
+                delegate.setOption(name, value)
+
+            override fun initialize(): EngineResult<Unit> {
+                inInitialize.set(true)
+                try {
+                    initEntered.countDown()
+                    check(allowInitProceed.await(5, TimeUnit.SECONDS))
+                    return delegate.initialize()
+                } finally {
+                    inInitialize.set(false)
+                }
+            }
+
+            override fun destroy() {
+                if (inInitialize.get()) {
+                    overlapDetected.set(true)
+                }
+                destroyCount.incrementAndGet()
+                delegate.destroy()
+            }
+        }
+
+        val config = testConfig()
+        val engine = NatsuyumeEngine(config, listOf(LibmpvBackendResource(config, trackedSession)))
+        engine.onShutdownWaiting = { shutdownWaiting.countDown() }
+
+        val initResult = AtomicReference<EngineResult<Unit>>()
+        val shutdownResult = AtomicReference<EngineResult<Unit>>()
+        val shutdownSawState = AtomicReference<EngineLifecycleState>()
+
+        val initThread = Thread { initResult.set(engine.initialize()) }
+        val shutdownThread = Thread {
+            shutdownResult.set(engine.shutdown())
+            shutdownSawState.set(engine.lifecycleState)
+            shutdownReturned.countDown()
+        }
+
+        try {
+            initThread.start()
+            assertTrue(initEntered.await(5, TimeUnit.SECONDS))
+
+            shutdownThread.start()
+            assertTrue(shutdownWaiting.await(5, TimeUnit.SECONDS))
+            assertEquals(0, destroyCount.get(), "destroy() must not run while initialize() is active")
+
+            allowInitProceed.countDown()
+            assertTrue(shutdownReturned.await(10, TimeUnit.SECONDS))
+        } finally {
+            allowInitProceed.countDown()
+            initThread.join(5000)
+            shutdownThread.join(5000)
+        }
+
+        assertEquals(false, overlapDetected.get(), "release()/destroy() overlapped active initialize()")
+        assertEquals(1, destroyCount.get())
+        assertEquals(EngineResult.Success(Unit), shutdownResult.get())
+        assertEquals(EngineLifecycleState.Shutdown, shutdownSawState.get())
+        assertIs<EngineError.InvalidState>(assertIs<EngineResult.Failure>(initResult.get()).error)
     }
 
     @Test

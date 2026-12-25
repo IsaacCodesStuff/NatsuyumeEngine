@@ -157,7 +157,7 @@ class LibmpvBackendResourceTest {
 
     @Test
     fun optionFailureStopsConfigurationSkipsInitializeAndDestroysHandleOnce() {
-        val optionError = EngineError.Backend(code = -5, operation = "setOption:vid", message = "option not found")
+        val optionError = EngineError.Backend(code = -5, operation = "mpv_set_option_string:vid", message = "option not found")
         val session = FakeMpvSession(
             onSetOption = { name, _ ->
                 if (name == "vid") EngineResult.Failure(optionError) else EngineResult.Success(Unit)
@@ -250,6 +250,19 @@ class LibmpvBackendResourceTest {
         assertEquals(EngineResult.Success(Unit), backend.release())
         assertEquals(EngineResult.Success(Unit), backend.release())
         assertEquals(1, session.destroyCount)
+    }
+
+    @Test
+    fun releaseBeforeInitializePreventsLibraryLoadAndCreation() {
+        val session = FakeMpvSession()
+        val backend = LibmpvBackendResource(testConfig(), session)
+
+        assertEquals(EngineResult.Success(Unit), backend.release())
+        val failure = assertIs<EngineResult.Failure>(backend.initialize())
+        val stateError = assertIs<EngineError.InvalidState>(failure.error)
+        assertEquals("Released", stateError.currentState)
+        assertTrue(session.events.isEmpty())
+        assertEquals(0, session.destroyCount)
     }
 
     @Test

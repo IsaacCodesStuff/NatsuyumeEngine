@@ -25,6 +25,17 @@ internal class LibmpvBackendResource(
     private var released: Boolean = false
 
     override fun initialize(): EngineResult<Unit> {
+        val releasedBeforeLoad = stateLock.withLock { released }
+        if (releasedBeforeLoad) {
+            return EngineResult.Failure(
+                EngineError.InvalidState(
+                    currentState = "Released",
+                    operation = "initialize",
+                    message = "Cannot initialize libmpv backend after release",
+                ),
+            )
+        }
+
         val loadResult = session.load()
         if (loadResult is EngineResult.Failure) {
             return loadResult

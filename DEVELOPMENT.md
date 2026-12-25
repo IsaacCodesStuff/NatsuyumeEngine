@@ -9,7 +9,7 @@
 
 ## Host Locale Requirement (`LC_NUMERIC=C`)
 
-> **Important:** `libmpv` requires the process-global C `LC_NUMERIC` locale to be `"C"` (or `"POSIX"`). Because `natsuyume_jni` deliberately does **not** mutate process-wide locale state via `setlocale()`, any Linux JVM host process initializing `NatsuyumeEngine` with the real `libmpv` backend must be launched with `LC_NUMERIC=C`:
+> **Important (Accepted Architectural Restriction):** `libmpv` requires the process-global C `LC_NUMERIC` locale to be `"C"` (or `"POSIX"`). Empirical testing on `libmpv` 2.6.0 (`mpv` v0.42.0) confirmed that thread-local `newlocale()`/`uselocale()` does not satisfy `mpv_create()` (and `libmpv` spawns internal threads via `pthread_create`). Because `natsuyume_jni` deliberately does **not** mutate process-wide locale state via `setlocale()`, any Linux JVM host process initializing `NatsuyumeEngine` with the real `libmpv` backend must be launched with `LC_NUMERIC=C`:
 >
 > ```bash
 > LC_NUMERIC=C JAVA_HOME=/usr/lib/jvm/java-21-openjdk java -Djava.library.path=native/build-linux ...

@@ -24,7 +24,10 @@ fun main() {
         exitProcess(1)
     }
     val error = result.error
-    if (error !is EngineError.Initialization || !error.message.contains("LC_NUMERIC=C")) {
+    if (error !is EngineError.Initialization ||
+        !error.message.contains("Incompatible native LC_NUMERIC locale") ||
+        !error.message.contains("LC_NUMERIC=C")
+    ) {
         println("UNEXPECTED_ERROR:$error")
         exitProcess(2)
     }
