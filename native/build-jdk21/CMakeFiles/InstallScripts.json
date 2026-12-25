@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/isaac/Development/Natsuyume/NatsuyumeEngine-Kotlin/native/build-jdk21/cmake_install.cmake"
+	],
+	"Parallel" : false
+}
