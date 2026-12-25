@@ -1,12 +1,12 @@
 plugins {
     id("com.android.application")
-    id("dev.flutter.flutter-gradle-plugin")
+    id("org.jetbrains.kotlin.android")
 }
 
 android {
     namespace = "com.isaaccodesstuff.natsuyume"
     compileSdk = 36
-    ndkVersion = "28.2.13676358"  // Pin explicitly — don't use flutter.ndkVersion
+    ndkVersion = "28.2.13676358"
 
     packaging {
         jniLibs {
@@ -23,9 +23,9 @@ android {
     defaultConfig {
         applicationId = "com.isaaccodesstuff.natsuyume"
         minSdk = 31
-        targetSdk = flutter.targetSdkVersion
-        versionCode = flutter.versionCode
-        versionName = flutter.versionName
+        targetSdk = 36
+        versionCode = 1
+        versionName = "0.9.5-anniversary"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -70,11 +70,8 @@ kotlin {
     }
 }
 
-flutter {
-    source = "../.."
-}
-
 dependencies {
-    implementation("androidx.media:media:1.7.0")
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.activity:activity-ktx:1.9.3")
+    implementation("androidx.media:media:1.7.0")
 }

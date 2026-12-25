@@ -33,24 +33,3 @@ target_include_directories(natsuyume_core PRIVATE
     ${JNI_INCLUDE}/taglib
     ${JNI_INCLUDE}/mpv
 )
-
-# ---------------------------------------------------------------------------
-# FFI bridge — thin C shim exposing NatsuyumeCore to Dart via dart:ffi
-# ---------------------------------------------------------------------------
-add_library(natsuyume_bridge SHARED
-    natsuyume_bridge.cpp
-)
-
-target_include_directories(natsuyume_bridge PRIVATE
-    ${CORE_ROOT}/src
-    ${CORE_ROOT}/src/core
-    ${CORE_ROOT}/src/domain
-    ${CORE_ROOT}/src/library
-    ${JNI_INCLUDE}
-    ${JNI_INCLUDE}/taglib
-)
-
-target_link_libraries(natsuyume_bridge PRIVATE
-    natsuyume_core
-    ${log-lib}
-)
