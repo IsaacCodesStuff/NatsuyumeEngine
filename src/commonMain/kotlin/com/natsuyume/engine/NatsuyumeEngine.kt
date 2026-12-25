@@ -4,6 +4,7 @@ import com.natsuyume.engine.error.EngineError
 import com.natsuyume.engine.error.EngineResult
 import com.natsuyume.engine.internal.EngineResource
 import com.natsuyume.engine.internal.LifecycleMonitor
+import com.natsuyume.engine.internal.createDefaultEngineResources
 import com.natsuyume.engine.logging.LogLevel
 import com.natsuyume.engine.model.EngineConfig
 import com.natsuyume.engine.state.EngineLifecycleState
@@ -20,7 +21,10 @@ class NatsuyumeEngine internal constructor(
     val config: EngineConfig,
     private val resources: List<EngineResource>,
 ) {
-    constructor(config: EngineConfig = EngineConfig()) : this(config, emptyList())
+    constructor(config: EngineConfig = EngineConfig()) : this(
+        config = config,
+        resources = createDefaultEngineResources(config),
+    )
 
     private val monitor = LifecycleMonitor()
 

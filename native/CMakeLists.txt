@@ -7,12 +7,28 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(NOT ANDROID)
     find_package(JNI REQUIRED)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
 endif()
 
-# Placeholder interface target for Milestone 0.
-# Actual JNI sources and libmpv bindings will be added in a future milestone.
-add_library(natsuyume_jni INTERFACE)
+add_library(natsuyume_jni SHARED
+    natsuyume_jni.cpp
+)
+
+set_target_properties(natsuyume_jni PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+
+target_compile_options(natsuyume_jni PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wconversion
+    -Wshadow
+)
 
 if(NOT ANDROID)
-    target_include_directories(natsuyume_jni INTERFACE ${JNI_INCLUDE_DIRS})
+    target_include_directories(natsuyume_jni PRIVATE ${JNI_INCLUDE_DIRS})
+    target_link_libraries(natsuyume_jni PRIVATE PkgConfig::MPV)
 endif()

@@ -124,7 +124,7 @@ class NatsuyumeEngineTest {
 
     @Test
     fun repeatedInitializationIsRejectedInReadyFailedAndShutdown() {
-        val readyEngine = NatsuyumeEngine(testConfig())
+        val readyEngine = NatsuyumeEngine(testConfig(), emptyList())
         assertEquals(EngineResult.Success(Unit), readyEngine.initialize())
         val readyRetry = assertIs<EngineResult.Failure>(readyEngine.initialize())
         assertIs<EngineError.InvalidState>(readyRetry.error)
@@ -322,14 +322,20 @@ class NatsuyumeEngineTest {
     @Test
     fun minimumLogLevelFiltersLowerSeverityEntries() {
         val logger = RecordingLogger()
-        val engine = NatsuyumeEngine(testConfig(logger = logger, minimumLogLevel = LogLevel.WARN))
+        val engine = NatsuyumeEngine(
+            config = testConfig(logger = logger, minimumLogLevel = LogLevel.WARN),
+            resources = emptyList(),
+        )
 
         assertEquals(EngineResult.Success(Unit), engine.initialize())
         assertEquals(EngineResult.Success(Unit), engine.shutdown())
         assertTrue(logger.entries.isEmpty())
 
         val infoLogger = RecordingLogger()
-        val infoEngine = NatsuyumeEngine(testConfig(logger = infoLogger, minimumLogLevel = LogLevel.INFO))
+        val infoEngine = NatsuyumeEngine(
+            config = testConfig(logger = infoLogger, minimumLogLevel = LogLevel.INFO),
+            resources = emptyList(),
+        )
         assertEquals(EngineResult.Success(Unit), infoEngine.initialize())
         assertEquals(EngineResult.Success(Unit), infoEngine.shutdown())
         assertEquals(2, infoLogger.entries.count { it.level == LogLevel.INFO })

@@ -4,7 +4,7 @@ Kotlin-first rewrite of **NatsuyumeEngine**, the local-first audio engine for Na
 
 ## Status
 
-**Milestone 2 — Engine Lifecycle & Configuration**
+**Milestone 3 — Playback Backend Bootstrap (`libmpv` / Linux JVM)**
 
 - Kotlin Multiplatform (`commonMain`, `jvmMain`) build foundation with Gradle (`8.13`) and version catalog (`gradle/libs.versions.toml`).
 - Minimal engine identity and logging contract (`EngineInfo`, `EngineLogger`).
@@ -12,13 +12,23 @@ Kotlin-first rewrite of **NatsuyumeEngine**, the local-first audio engine for Na
   - `model/`: `TrackId`, `MediaLocation`, `PlaybackPosition`, `MediaDuration`, `TrackRef`, `Volume`.
   - `error/`: `EngineError`, `EngineResult`.
   - `state/`: `EngineLifecycleState`, `PlaybackState` (pure transition validators; `Ready` distinct from `Paused`, `Ready -> Paused` disallowed).
-- Engine lifecycle & configuration (Milestone 2):
+- Engine lifecycle & configuration (Milestone 2, preserved):
   - `model/EngineConfig.kt`: immutable platform-independent config (`initialVolume`, `logger`, `minimumLogLevel`).
   - `NatsuyumeEngine.kt`: directly constructible engine instance with synchronous, monitor-serialized `initialize()` and `shutdown()`, LIFO rollback/cleanup of attempted resources (including a failing resource), reentrancy rejection from resource callbacks, single cleanup ownership, permanent per-instance `Shutdown`, and idempotent repeated `shutdown()` calls that wait until teardown completes.
   - `internal/`: `EngineResource` and `expect`/`actual` `LifecycleMonitor` (JVM `synchronized`/`wait`/`notifyAll`).
   - Error & exception semantics: returned cleanup errors are logged (without interrupting remaining releases) and retained on direct `shutdown()`; thrown cleanup exceptions attach as suppressed exceptions (with self-suppression protection) and propagate when superseding returned errors or on direct `shutdown()`; logger failures never interrupt cleanup.
-- CMake stub for the future JNI adapter (`native/CMakeLists.txt`).
-- **Verification status:** Verified on Linux JVM (JDK 21, Gradle 8.13) with 36/36 tests passing across Milestone 0, 1, and 2 sequential and concurrency suites. Android API 25 runtime compatibility remains **unverified** (no Android NDK or `androidTarget()` configured yet), and no `libmpv`/JNI backend, playback orchestration, queues, persistence, SQLite, TagLib, or UI code is implemented yet.
+- Playback backend bootstrap (Milestone 3):
+  - Public `NatsuyumeEngine(config)` constructs one `LibmpvBackendResource` via `createDefaultEngineResources(config)` without eagerly loading native code.
+  - `commonMain/internal/`: `MpvBootstrapSession`, `LibmpvBackendResource`, locale-independent `formatMpvVolume()`, strict ASCII validation (`validateAsciiOptionString()`), and `isCompatibleLcNumeric()`. No raw native pointers escape into `commonMain` or public APIs.
+  - `jvmMain/internal/`: `MpvNativeBridge` (`System.loadLibrary("natsuyume_jni")`) and `JvmMpvBootstrapSession` owning at most one private `mpv_handle*` cleared before `mpv_terminate_destroy()`.
+  - `native/`: CMake-built C++17 shared library (`libnatsuyume_jni.so`) exposing only `JNI_OnLoad`, using `RegisterNatives` (`JNI_VERSION_1_6`) with `javap`-verified descriptors, `PkgConfig` (`mpv`), zero native threads, zero callbacks, and **no `setlocale()` mutation**.
+  - **Host locale requirement:** On Linux JVM, the host process must launch with `LC_NUMERIC=C` (or `POSIX`). Incompatible locales return `EngineError.Initialization`. Setting `LC_NUMERIC=C` preserves Java's `Locale.getDefault()`.
+  - Bootstrap options: `vo=null`, `vid=no`, `audio-display=no`, and `volume=<0..100>` converted from `EngineConfig.initialVolume`.
+- **Verification & status:** **Implemented & Verified on Linux JVM** (JDK 21, Gradle 8.13, CMake 4.5.2, `libmpv` 2.6.0 / `mpv` v0.42.0) — **not yet marked Stable**:
+  - `./gradlew check`: **46/46** passed (36 M0–M2 regression tests + 10 M3 backend unit tests; 0 skipped).
+  - `./gradlew nativeIntegrationTest`: **7/7** passed against real `libnatsuyume_jni.so` and `libmpv` (0 skipped).
+  - Android API 25 runtime compatibility remains **unverified** (no Android NDK or `androidTarget()` configured).
+  - Playback commands, queues, event processing, StateFlow/SharedFlow, library scanning, SQLite, TagLib, persistence, and UI are **not implemented** (deferred to later milestones).
 
 ## Legacy Reference
 
