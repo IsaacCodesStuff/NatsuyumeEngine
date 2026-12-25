@@ -21,6 +21,44 @@ internal object MpvNativeBridge {
     const val CREATE_ERROR_LOCALE = -1
     const val CREATE_ERROR_MPV_NULL = -2
 
+    const val MPV_FORMAT_NONE = 0
+    const val MPV_FORMAT_STRING = 1
+    const val MPV_FORMAT_FLAG = 3
+    const val MPV_FORMAT_INT64 = 4
+    const val MPV_FORMAT_DOUBLE = 5
+    const val MPV_FORMAT_NODE_MAP = 8
+
+    const val MPV_EVENT_NONE = 0
+    const val MPV_EVENT_SHUTDOWN = 1
+    const val MPV_EVENT_LOG_MESSAGE = 2
+    const val MPV_EVENT_GET_PROPERTY_REPLY = 3
+    const val MPV_EVENT_SET_PROPERTY_REPLY = 4
+    const val MPV_EVENT_COMMAND_REPLY = 5
+    const val MPV_EVENT_START_FILE = 6
+    const val MPV_EVENT_END_FILE = 7
+    const val MPV_EVENT_FILE_LOADED = 8
+    const val MPV_EVENT_SEEK = 20
+    const val MPV_EVENT_PLAYBACK_RESTART = 21
+    const val MPV_EVENT_PROPERTY_CHANGE = 22
+    const val MPV_EVENT_QUEUE_OVERFLOW = 24
+
+    const val MPV_END_FILE_REASON_EOF = 0
+    const val MPV_END_FILE_REASON_STOP = 2
+    const val MPV_END_FILE_REASON_QUIT = 3
+    const val MPV_END_FILE_REASON_ERROR = 4
+    const val MPV_END_FILE_REASON_REDIRECT = 5
+
+    /**
+     * Maximum finite timeout accepted by [nativeWaitEvent]. Bounds the duration of an entered
+     * `mpv_wait_event()` call (rejecting infinite `< 0.0` waits). `libmpv`'s sticky `mpv_wakeup()`
+     * also preserves a pre-entry wakeup; destruction still depends on outstanding lease holders
+     * being scheduled and completing their operations.
+     */
+    const val MAX_WAIT_TIMEOUT_SECONDS = 5.0
+
+    internal fun isSupportedObserveFormat(format: Int): Boolean =
+        format == MPV_FORMAT_NONE || format == MPV_FORMAT_FLAG || format == MPV_FORMAT_DOUBLE
+
     private val loadLock = Any()
 
     @Volatile
@@ -79,6 +117,97 @@ internal object MpvNativeBridge {
 
     @JvmStatic
     internal external fun nativeErrorString(code: Int): String
+
+    @JvmStatic
+    internal external fun nativeLoadFileAsync(
+        handle: Long,
+        requestId: Long,
+        utf8Path: ByteArray,
+        flag: String,
+    ): Int
+
+    @JvmStatic
+    internal external fun nativeCommandAsync(
+        handle: Long,
+        requestId: Long,
+        args: Array<String>,
+    ): Int
+
+    @JvmStatic
+    internal external fun nativeSetPropertyFlagAsync(
+        handle: Long,
+        requestId: Long,
+        name: String,
+        value: Boolean,
+    ): Int
+
+    @JvmStatic
+    internal external fun nativeAbortAsyncCommand(handle: Long, requestId: Long)
+
+    @JvmStatic
+    internal external fun nativeObserveProperty(
+        handle: Long,
+        replyUserdata: Long,
+        name: String,
+        format: Int,
+    ): Int
+
+    @JvmStatic
+    internal external fun nativeWaitEvent(
+        handle: Long,
+        timeoutSeconds: Double,
+        outEvent: MpvRawEvent,
+    ): Int
+
+    @JvmStatic
+    internal external fun nativeWakeup(handle: Long)
+}
+
+/**
+ * Caller-owned, reusable snapshot of one `mpv_event` copied out of libmpv's borrowed memory
+ * before [MpvNativeBridge.nativeWaitEvent] returns.
+ *
+ * Threading contract: [MpvNativeBridge.nativeWaitEvent] calls [reset] and mutates this
+ * instance in place. Do not read or write it concurrently while `nativeWaitEvent` is running.
+ * No native pointers or borrowed `mpv_node` memory escape JNI.
+ */
+internal class MpvRawEvent {
+    var eventId: Int = MpvNativeBridge.MPV_EVENT_NONE
+    var errorCode: Int = 0
+    var replyUserdata: Long = 0L
+
+    var hasEntryId: Boolean = false
+    var entryId: Long = 0L
+    var endReason: Int = 0
+
+    var propertyFormat: Int = MpvNativeBridge.MPV_FORMAT_NONE
+    var propertyName: String? = null
+    var flagValue: Boolean = false
+    var doubleValue: Double = 0.0
+
+    var commandResultFormat: Int = MpvNativeBridge.MPV_FORMAT_NONE
+    var commandResultSummary: String? = null
+    var commandResultTruncated: Boolean = false
+    var hasLoadfileEntryId: Boolean = false
+    var loadfileEntryId: Long = 0L
+
+    fun reset() {
+        eventId = MpvNativeBridge.MPV_EVENT_NONE
+        errorCode = 0
+        replyUserdata = 0L
+        hasEntryId = false
+        entryId = 0L
+        endReason = 0
+        propertyFormat = MpvNativeBridge.MPV_FORMAT_NONE
+        propertyName = null
+        flagValue = false
+        doubleValue = 0.0
+        commandResultFormat = MpvNativeBridge.MPV_FORMAT_NONE
+        commandResultSummary = null
+        commandResultTruncated = false
+        hasLoadfileEntryId = false
+        loadfileEntryId = 0L
+    }
 }
 
 /**
@@ -89,8 +218,10 @@ internal object MpvNativeBridge {
 internal class JvmMpvBootstrapSession : MpvBootstrapSession {
     private val handleGate = MpvHandleGate(
         ops = object : MpvHandleOps {
-            // nativeWakeup is introduced in M5.2.2; M5.2.1 has no blocking event waits yet.
-            override fun wakeup(handle: Long) = Unit
+            override fun wakeup(handle: Long) {
+                MpvNativeBridge.nativeWakeup(handle)
+            }
+
             override fun terminateDestroy(handle: Long) {
                 MpvNativeBridge.nativeTerminateDestroy(handle)
             }
@@ -198,5 +329,182 @@ internal class JvmMpvBootstrapSession : MpvBootstrapSession {
 
     override fun destroy() {
         handleGate.destroy()
+    }
+
+    internal fun loadFileAsync(
+        requestId: Long,
+        path: String,
+        flag: String = "replace",
+    ): EngineResult<Unit> {
+        if (requestId <= 0L) {
+            return EngineResult.Failure(
+                EngineError.InvalidArgument(
+                    parameter = "requestId",
+                    message = "Async command requestId must be positive: $requestId",
+                ),
+            )
+        }
+        val encodedPath = when (val encoded = encodeUtf8NonNulPath(path)) {
+            is EngineResult.Failure -> return encoded
+            is EngineResult.Success -> encoded.value
+        }
+        val flagValidation = validateAsciiOptionString("loadfile.flag", flag, allowEmpty = false)
+        if (flagValidation is EngineResult.Failure) {
+            return flagValidation
+        }
+        val leased = handleGate.withActiveHandle("mpv_command_async:loadfile") { activeHandle ->
+            MpvNativeBridge.nativeLoadFileAsync(activeHandle, requestId, encodedPath, flag)
+        }
+        return mapNativeResult(leased, "mpv_command_async:loadfile", "loadfile submission failed")
+    }
+
+    internal fun commandAsync(
+        requestId: Long,
+        args: Array<String>,
+    ): EngineResult<Unit> {
+        if (requestId <= 0L) {
+            return EngineResult.Failure(
+                EngineError.InvalidArgument(
+                    parameter = "requestId",
+                    message = "Async command requestId must be positive: $requestId",
+                ),
+            )
+        }
+        if (args.isEmpty()) {
+            return EngineResult.Failure(
+                EngineError.InvalidArgument(
+                    parameter = "args",
+                    message = "Async command args must not be empty",
+                ),
+            )
+        }
+        for (i in args.indices) {
+            val validation = validateAsciiOptionString(
+                parameter = "args[$i]",
+                value = args[i],
+                allowEmpty = i > 0,
+            )
+            if (validation is EngineResult.Failure) {
+                return validation
+            }
+        }
+        val op = "mpv_command_async:${args[0]}"
+        val leased = handleGate.withActiveHandle(op) { activeHandle ->
+            MpvNativeBridge.nativeCommandAsync(activeHandle, requestId, args)
+        }
+        return mapNativeResult(leased, op, "mpv_command_async('${args[0]}') failed")
+    }
+
+    internal fun setPropertyFlagAsync(
+        requestId: Long,
+        name: String,
+        value: Boolean,
+    ): EngineResult<Unit> {
+        if (requestId <= 0L) {
+            return EngineResult.Failure(
+                EngineError.InvalidArgument(
+                    parameter = "requestId",
+                    message = "Async property requestId must be positive: $requestId",
+                ),
+            )
+        }
+        val validation = validateAsciiOptionString("property.name", name, allowEmpty = false)
+        if (validation is EngineResult.Failure) {
+            return validation
+        }
+        val op = "mpv_set_property_async:$name"
+        val leased = handleGate.withActiveHandle(op) { activeHandle ->
+            MpvNativeBridge.nativeSetPropertyFlagAsync(activeHandle, requestId, name, value)
+        }
+        return mapNativeResult(leased, op, "mpv_set_property_async('$name'=$value) failed")
+    }
+
+    internal fun observeProperty(
+        replyUserdata: Long,
+        name: String,
+        format: Int,
+    ): EngineResult<Unit> {
+        if (replyUserdata <= 0L) {
+            return EngineResult.Failure(
+                EngineError.InvalidArgument(
+                    parameter = "replyUserdata",
+                    message = "Property observation replyUserdata must be positive: $replyUserdata",
+                ),
+            )
+        }
+        if (!MpvNativeBridge.isSupportedObserveFormat(format)) {
+            return EngineResult.Failure(
+                EngineError.InvalidArgument(
+                    parameter = "format",
+                    message = "Unsupported property observe format: $format (supported: NONE, FLAG, DOUBLE)",
+                ),
+            )
+        }
+        val validation = validateAsciiOptionString("property.name", name, allowEmpty = false)
+        if (validation is EngineResult.Failure) {
+            return validation
+        }
+        val op = "mpv_observe_property:$name"
+        val leased = handleGate.withActiveHandle(op) { activeHandle ->
+            MpvNativeBridge.nativeObserveProperty(activeHandle, replyUserdata, name, format)
+        }
+        return mapNativeResult(leased, op, "mpv_observe_property('$name') failed")
+    }
+
+    internal fun waitEvent(
+        timeoutSeconds: Double,
+        outEvent: MpvRawEvent,
+    ): EngineResult<Unit> {
+        if (!timeoutSeconds.isFinite() ||
+            timeoutSeconds < 0.0 ||
+            timeoutSeconds > MpvNativeBridge.MAX_WAIT_TIMEOUT_SECONDS
+        ) {
+            outEvent.reset()
+            return EngineResult.Failure(
+                EngineError.InvalidArgument(
+                    parameter = "timeoutSeconds",
+                    message = "Event wait timeout must be finite and within 0.0..${MpvNativeBridge.MAX_WAIT_TIMEOUT_SECONDS}: $timeoutSeconds",
+                ),
+            )
+        }
+        val leased = handleGate.withActiveHandle("mpv_wait_event") { activeHandle ->
+            MpvNativeBridge.nativeWaitEvent(activeHandle, timeoutSeconds, outEvent)
+        }
+        return mapNativeResult(leased, "mpv_wait_event", "mpv_wait_event() failed")
+    }
+
+    internal fun abortAsyncCommand(requestId: Long): Boolean {
+        if (requestId <= 0L) {
+            return false
+        }
+        return handleGate.withClosingCapableHandle { leasedHandle ->
+            MpvNativeBridge.nativeAbortAsyncCommand(leasedHandle, requestId)
+        }
+    }
+
+    internal fun wakeup(): Boolean = handleGate.withClosingCapableHandle { leasedHandle ->
+        MpvNativeBridge.nativeWakeup(leasedHandle)
+    }
+
+    private fun mapNativeResult(
+        leased: EngineResult<Int>,
+        operation: String,
+        failurePrefix: String,
+    ): EngineResult<Unit> {
+        val rc = when (leased) {
+            is EngineResult.Failure -> return leased
+            is EngineResult.Success -> leased.value
+        }
+        if (rc < 0) {
+            val detail = MpvNativeBridge.nativeErrorString(rc)
+            return EngineResult.Failure(
+                EngineError.Backend(
+                    code = rc,
+                    operation = operation,
+                    message = "$failurePrefix: $detail",
+                ),
+            )
+        }
+        return EngineResult.Success(Unit)
     }
 }

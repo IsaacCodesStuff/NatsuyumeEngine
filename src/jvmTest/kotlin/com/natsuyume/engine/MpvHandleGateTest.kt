@@ -452,6 +452,76 @@ class MpvHandleGateTest {
     }
 
     @Test
+    fun wakeupBeforeWaitEventEntryReleasesLeaseAndAllowsDestroyToComplete() {
+        val leaseAcquired = CountDownLatch(1)
+        val allowEnterWait = CountDownLatch(1)
+        val wakeupCalled = CountDownLatch(1)
+        val waitExited = CountDownLatch(1)
+        val destroyFinished = CountDownLatch(1)
+        val wakeupPending = AtomicBoolean(false)
+        val terminateCount = AtomicInteger(0)
+        val failure = AtomicReference<Throwable?>()
+
+        val ops = FakeHandleOps(
+            onWakeup = {
+                wakeupPending.set(true)
+                wakeupCalled.countDown()
+            },
+            onTerminateDestroy = {
+                terminateCount.incrementAndGet()
+            },
+        )
+        val gate = MpvHandleGate(ops)
+        assertEquals(EngineResult.Success(Unit), gate.beginCreate())
+        assertTrue(gate.finishCreate(808L))
+
+        val waitThread = Thread {
+            runCatching {
+                val res = gate.withActiveHandle("mpv_wait_event") {
+                    leaseAcquired.countDown()
+                    // Deterministically pause AFTER lease acquisition and BEFORE entering wait.
+                    check(allowEnterWait.await(5, TimeUnit.SECONDS))
+                    // Models libmpv's documented sticky wakeup latch (client.h:1722-1727).
+                    assertTrue(wakeupPending.compareAndSet(true, false), "Expected sticky wakeup before wait entry")
+                }
+                assertEquals(EngineResult.Success(Unit), res)
+            }.onFailure { failure.compareAndSet(null, it) }
+                .also { waitExited.countDown() }
+        }
+        val destroyThread = Thread {
+            runCatching {
+                gate.destroy()
+            }.onFailure { failure.compareAndSet(null, it) }
+                .also { destroyFinished.countDown() }
+        }
+
+        try {
+            waitThread.start()
+            assertTrue(leaseAcquired.await(5, TimeUnit.SECONDS))
+
+            destroyThread.start()
+            // Wait until destroy() has already transitioned to Closing and invoked wakeup().
+            assertTrue(wakeupCalled.await(5, TimeUnit.SECONDS))
+            assertEquals(MpvHandleGate.State.Closing, gate.currentState())
+            assertEquals(0, terminateCount.get())
+            assertFalse(destroyFinished.await(100, TimeUnit.MILLISECONDS))
+
+            // Now let the reader enter the wait AFTER wakeup() already executed.
+            allowEnterWait.countDown()
+            assertTrue(waitExited.await(5, TimeUnit.SECONDS))
+            assertTrue(destroyFinished.await(5, TimeUnit.SECONDS))
+        } finally {
+            allowEnterWait.countDown()
+            waitThread.join(5_000)
+            destroyThread.join(5_000)
+        }
+
+        assertEquals(null, failure.get())
+        assertEquals(1, terminateCount.get())
+        assertEquals(MpvHandleGate.State.Destroyed, gate.currentState())
+    }
+
+    @Test
     fun encodeUtf8NonNulPathHandlesAsciiMultibyteAndRejectsInvalidInputs() {
         val ascii = assertIs<EngineResult.Success<ByteArray>>(encodeUtf8NonNulPath("/music/song.flac")).value
         assertContentEquals("/music/song.flac".encodeToByteArray(), ascii)

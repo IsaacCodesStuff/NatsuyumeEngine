@@ -23,7 +23,7 @@ NatsuyumeEngine-Kotlin/
 │   └── wrapper/                  # Gradle wrapper
 ├── native/
 │   ├── CMakeLists.txt            # C++17 JNI adapter build configuration (natsuyume_jni)
-│   └── natsuyume_jni.cpp         # Minimal synchronous JNI-to-libmpv bootstrap bridge
+│   └── natsuyume_jni.cpp         # Thin JNI-to-libmpv bootstrap, async command, property, event & wakeup bridge
 └── src/
     ├── commonMain/kotlin/        # Shared Kotlin engine logic, contracts & backend resource
     ├── commonTest/kotlin/        # Shared unit tests (no native library required)
@@ -47,13 +47,13 @@ NatsuyumeEngine-Kotlin/
 
 - `expect`/`actual` platform implementations (`platformName()`, `LifecycleMonitor`, `createDefaultEngineResources()`).
 - Native library loading (`System.loadLibrary("natsuyume_jni")`) and `internal` JNI bridge declarations (`MpvNativeBridge`).
-- Single-instance native handle ownership (`JvmMpvBootstrapSession`, private `Long` handle cleared before calling `mpv_terminate_destroy()`).
+- Single-instance native handle ownership (`JvmMpvBootstrapSession` delegating to `MpvHandleGate` with creation reservation, operation leases, and single destruction-owner protocol).
 - Platform-specific audio focus, media session, or filesystem integration (future milestones).
 
 ### Native (`native/`)
 
-- CMake-built C++17 JNI shared library (`libnatsuyume_jni.so`) exposing only `JNI_OnLoad` and registering native methods explicitly via `RegisterNatives` (`JNI_VERSION_1_6`).
-- Performs synchronous bootstrap calls only: `mpv_client_api_version()`, read-only `setlocale(LC_NUMERIC, nullptr)`, `mpv_create()`, `mpv_set_option_string()`, `mpv_initialize()`, `mpv_terminate_destroy()`, and `mpv_error_string()`.
+- CMake-built C++17 JNI shared library (`libnatsuyume_jni.so`) exposing `JNI_OnLoad` and registering native methods explicitly via `RegisterNatives` (`JNI_VERSION_1_6`).
+- Performs thin synchronous calls: bootstrap (`mpv_client_api_version()`, read-only `setlocale(LC_NUMERIC, nullptr)`, `mpv_create()`, `mpv_set_option_string()`, `mpv_initialize()`, `mpv_terminate_destroy()`, `mpv_error_string()`) and M5.2.2 primitives (`mpv_command_async()`, `mpv_set_property_async()`, `mpv_abort_async_command()`, `mpv_observe_property()`, `mpv_wait_event()`, `mpv_wakeup()`).
 - `nativeCreate([I)J` writes an explicit status code (`CREATE_OK`, `CREATE_ERROR_LOCALE`, or `CREATE_ERROR_MPV_NULL`) into the caller-supplied output array so Kotlin can distinguish incompatible `LC_NUMERIC` from `mpv_create()` returning `NULL`. Null or zero-length output arrays return `0` without writing.
 - `toFnPtr()` enforces `static_assert(sizeof(Fn) == sizeof(void*))` so the function-pointer-to-`void*` assumption for JNI `RegisterNatives` is checked at compile time.
 - Zero native threads, zero callbacks across JNI, zero retained Kotlin references, and zero global mutable state.
@@ -74,7 +74,8 @@ Accordingly, the host/launcher locale contract is retained as an **accepted arch
 
 ## JNI String Encoding & Registration
 
-- Bootstrap option names and values (`vo=null`, `vid=no`, `audio-display=no`, `volume=<0..100 ASCII decimal>`) are validated as non-NUL 7-bit ASCII (`0x01..0x7F`) on both Kotlin and C++ sides, where JNI modified UTF-8 and standard UTF-8 are byte-for-byte identical. Non-ASCII paths will require explicit UTF-16→UTF-8 conversion in a later milestone.
+- Bootstrap option names/values, property names, and `nativeCommandAsync` keywords/arguments remain validated as non-NUL 7-bit ASCII (`0x01..0x7F`) on both Kotlin and C++ sides, where JNI modified UTF-8 and standard UTF-8 are byte-for-byte identical.
+- Media paths use separate `nativeLoadFileAsync(handle, requestId, utf8Path, flag)`: Kotlin encodes with strict `encodeToByteArray(throwOnInvalidSequence = true)` (rejecting blank paths, embedded NUL, and malformed UTF-16 surrogates as `EngineError.InvalidArgument`), and C++ copies `jbyteArray` via `GetByteArrayRegion`, checks pending JNI exceptions, scans for embedded `0x00`, and null-terminates before calling `mpv_command_async`.
 - Native methods are bound via `RegisterNatives` in `JNI_OnLoad` using descriptors verified with `javap -s -p` against the compiled `MpvNativeBridge` class.
 
 ## Backend Ownership & Error Mapping
@@ -132,8 +133,38 @@ Accordingly, the host/launcher locale contract is retained as an **accepted arch
     - Reentrant command or `close()` calls from the active command owner thread return `EngineError.InvalidState` without deadlocking.
   - `FakePlaybackBackend` (in `commonTest`) provides thread-safe command recording, configurable submission results, and immediate or queued delayed event delivery without mutating `PlaybackStateStore`.
 - **Deferred / Not yet implemented:**
-  - M5.2–M5.5: JNI command/property/event functions, native handle lease gate, UTF-8 path encoding, `mpv_command_async`, `mpv_wait_event`, dedicated event-reader thread, `keep-open=yes` verification, EOF-outside-`Playing` handling without weakening M1 transitions, event-to-M4 synchronization, public `NatsuyumeEngine` playback methods, and real libmpv playback integration tests.
+  - M5.3–M5.5: Kotlin-owned event-reader thread, event-to-M4 synchronization, correlation policy for property events lacking `playlist_entry_id`, EOF-outside-`Playing` handling without weakening M1 transitions, public `NatsuyumeEngine` playback methods, and real libmpv playback integration tests.
   - Runtime volume changes, queues, playlists, `SharedFlow`, persistence, scanning, gapless playback, crossfade, Compose UI, and Android NDK integration.
+
+## Native Handle Gate & JNI Playback Primitives (Milestone 5.2.1–5.2.2)
+
+- **Implemented & Verified (`jvmMain/internal/` & `native/`):**
+  - `MpvHandleGate` enforces `NoHandle`, `Creating`, `Active`, `Closing`, `Destroyed`, and terminal `DestroyFailed` states under a leaf lock (`LifecycleMonitor`), with creation reservation (`beginCreate` / `finishCreate` / `abortCreate`), active-only leases, closing-capable leases (`wakeup`, `abortAsyncCommand`), and a single destruction-owner protocol that never holds locks across JNI calls and never marks failed teardown as `Destroyed`.
+  - `MpvRawEvent` is a caller-owned reusable DTO reset before every `nativeWaitEvent` call (not safe for concurrent access while `nativeWaitEvent` runs). All fields are copied out of borrowed `mpv_event` memory with explicit absence markers (`hasEntryId`, `propertyFormat`, `propertyName`, `commandResultFormat`, `commandResultSummary`, `commandResultTruncated`, `hasLoadfileEntryId`) and pending JNI exception checks. Zero native pointers or borrowed `mpv_node` memory escape JNI.
+  - Command-result diagnostic summaries are bounded (max 256 bytes, max 16 top-level map entries, non-printable/non-ASCII bytes escaped as `\xHH` so `NewStringUTF` always receives valid 7-bit ASCII) with no recursive `mpv_node` marshalling.
+  - `JvmMpvBootstrapSession` connects `MpvHandleOps.wakeup` to `nativeWakeup` and exposes gate-leased `internal` methods (`loadFileAsync`, `commandAsync`, `setPropertyFlagAsync`, `observeProperty`, `waitEvent`, `abortAsyncCommand`, `wakeup`). All async command/property/observe request IDs must be strictly positive (`> 0L`).
+  - Property observation formats are restricted identically on Kotlin and C++ sides to `{MPV_FORMAT_NONE, MPV_FORMAT_FLAG, MPV_FORMAT_DOUBLE}` so every accepted format is faithfully copied and reset in `MpvRawEvent`.
+  - `waitEvent` / `nativeWaitEvent` enforce a finite bounded timeout (`0.0..MAX_WAIT_TIMEOUT_SECONDS`, where `MAX_WAIT_TIMEOUT_SECONDS = 5.0`), rejecting negative (infinite) and non-finite timeouts. The finite wait timeout bounds the duration of an entered `mpv_wait_event()` call. `libmpv`'s sticky `mpv_wakeup()` guarantee (`client.h:1722-1731`) also preserves a wakeup issued before wait entry, allowing a subsequently scheduled reader to return promptly. Destruction still depends on outstanding lease holders being scheduled and completing their operations.
+
+## Real `libmpv` Behavior Experiments (Milestone 5.2.3)
+
+Tested on Linux JVM (`LC_NUMERIC=C`, `ao=null`, generated silent PCM WAV fixtures) against **`libmpv` 2.6.0 / `mpv` v0.42.0** (`MpvBehaviorExperimentsIntegrationTest`). Observations below are strictly separated from documented API guarantees:
+
+- **Experiment A — `loadfile <path> replace` command reply & `playlist_entry_id`:**
+  - *Observed (`libmpv` 2.6.0):* `MPV_EVENT_COMMAND_REPLY` returned `MPV_FORMAT_NODE_MAP` (`cmdFmt=8`) containing `playlist_entry_id=int64=<id>` (`hasLoadfileEntryId=true`, `cmdTrunc=false`) for valid ASCII (`entryId=1`), missing file (`entryId=2`), and valid non-ASCII UTF-8 with 4-byte emoji `夏夢_🎵.wav` (`entryId=3`). For the valid loads, `COMMAND_REPLY.loadfileEntryId` matched the subsequent `START_FILE.entryId`.
+  - *Critical distinction:* For the missing file, `COMMAND_REPLY` still reported `errorCode=0` (command accepted into playlist); failure arrived asynchronously as `END_FILE(entryId=2, reason=4/MPV_END_FILE_REASON_ERROR)`.
+  - *Unresolved / caution:* `loadfile`'s `playlist_entry_id` return map is **not** documented in the installed `mpv.1.gz` `loadfile` entry; treat it as an observed `libmpv` 2.6.0 behavior that must be checked defensively across future/Android `libmpv` versions.
+- **Experiment B — Event ordering & rapid replacement:**
+  - *Documented (`mpv.1.gz` / `client.h`):* `loadfile replace` returns before the previous file stops; `START_FILE` and `END_FILE` carry `playlist_entry_id`; `FILE_LOADED`, `PLAYBACK_RESTART`, `AUDIO_RECONFIG`, and `PROPERTY_CHANGE` do **not** carry `playlist_entry_id` or command `requestId`.
+  - *Observed (5/5 active replacements):* `COMMAND_REPLY` for B arrived before `END_FILE(STOP, entryA)` and before `START_FILE(entryB)`.
+  - *Observed (back-to-back `loadfile A` → `loadfile B` without waiting):* `COMMAND_REPLY` returned `entryId=11` (A) and `entryId=12` (B); libmpv emitted `END_FILE(STOP, entryId=10)` then `START_FILE(entryId=12)` — **`entryId=11` was skipped completely with no `START_FILE` or `END_FILE`**. A naive FIFO queue binding `START_FILE` events to submitted loads would mis-correlate `entryId=12` to load A.
+- **Experiment C — `keep-open=yes` and EOF (`ao-null-untimed=yes`, 400ms WAV):**
+  - *Observed (`keep-open=yes`):* Emitted `START_FILE(1)` → `pause:false` → `FILE_LOADED` → `PLAYBACK_RESTART` → `core-idle:true` → `idle-active:false` → `eof-reached:true` → `duration:0.4` → `pause:true`. **No `END_FILE` was emitted at EOF.** Loading track B afterward succeeded cleanly (`END_FILE(STOP, entryId=1)` → `eof-reached:<none>` → `duration:<none>` → `START_FILE(2)` → `FILE_LOADED`).
+  - *Observed (`keep-open=no`, contrast):* Emitted `END_FILE(EOF, entryId=1)` instead of holding the file open.
+  - *Implication for M5.4:* Under `keep-open=yes`, EOF is observed via `eof-reached:true` (a `PROPERTY_CHANGE` without `entryId`), not `END_FILE(EOF)`.
+- **Experiment D — `pause` behavior during replacement (3/3 iterations):**
+  - *Observed:* Replacing paused file A (`pause=true`) with `loadfile B replace` left `pause` at `true` across all 3 runs (`pauseChanged=false`, `pauseAfterB=true`). `FILE_LOADED` fired while paused.
+  - *Implication for M5.4:* Because M5's approved contract defaults `Load(autoPlay = true)`, M5.4 must explicitly address clearing `pause` when replacing a paused track (per-file option vs. `setPropertyFlagAsync("pause", false)` — not implemented in M5.2).
 
 ## Android API 25 Compatibility Analysis
 

@@ -4,7 +4,7 @@ Kotlin-first rewrite of **NatsuyumeEngine**, the local-first audio engine for Na
 
 ## Status
 
-**Milestone 5.1 — Playback Backend Contract, Fake Backend, and Command Coordinator (Linux JVM)**
+**Milestone 5.2.3 — Native Handle Gate, JNI Primitives, and Real `libmpv` Behavior Experiments (Linux JVM)**
 
 - Kotlin Multiplatform (`commonMain`, `jvmMain`) build foundation with Gradle (`8.13`) and version catalog (`gradle/libs.versions.toml`).
 - Minimal engine identity and logging contract (`EngineInfo`, `EngineLogger`).
@@ -34,14 +34,18 @@ Kotlin-first rewrite of **NatsuyumeEngine**, the local-first audio engine for Na
   - `commonMain/internal/PlaybackBackend.kt`: minimal `internal` playback boundary defining `PlaybackCommand` (`Load` defaulting to `autoPlay = true`, `Play`, `Pause`, `Stop`, `Seek` defaulting to `exact = true`), `EndReason`, typed `BackendEvent` observations (with honest `requestId` and optional opaque `entryId` correlation; no assumption that `loadfile` returns an entry ID), `BackendEventListener`, and `PlaybackBackend`. No raw native pointers, `Long` handles, or JNI types cross this boundary.
   - `commonMain/internal/PlaybackCoordinator.kt`: non-suspending `internal` command coordinator serializing `load`/`play`/`pause`/`stop`/`seek` submissions and `close()` against M4's `PlaybackStateStore` via a leaf-lock single-owner slot (`commandLock` is never held across `PlaybackStateStore`, `Engine` monitor, `StateFlow` publication, or `PlaybackBackend.submit`). Submission success never fabricates playback state transitions; `pause()` in `Ready` returns `EngineError.InvalidState`; `stop()` in `Idle` is an idempotent no-op.
   - `commonTest/internal/FakePlaybackBackend.kt`: deterministic test double recording submitted commands, simulating failures/delays, and injecting `BackendEvent`s explicitly without mutating `PlaybackStateStore`.
-  - No public playback methods are exposed on `NatsuyumeEngine` yet (deferred until M5.2–M5.4 wire the real libmpv backend).
+  - No public playback methods are exposed on `NatsuyumeEngine` yet (deferred until M5.3–M5.4 wire the real libmpv backend).
+- Native handle gate, UTF-8 path encoding, and JNI primitives (Milestone 5.2.1–5.2.2):
+  - `jvmMain/internal/MpvHandleGate.jvm.kt`: `MpvHandleGate` (states `NoHandle`, `Creating`, `Active`, `Closing`, `Destroyed`, `DestroyFailed`) with creation reservation, `withActiveHandle` / `withClosingCapableHandle` leases, single destruction-owner protocol, and strict UTF-8 non-NUL `encodeUtf8NonNulPath()` (`encodeToByteArray(throwOnInvalidSequence = true)` rejecting malformed UTF-16).
+  - `jvmMain/internal/MpvNativeBridge.jvm.kt`: adds `MpvRawEvent` (caller-owned reusable DTO with explicit `reset()` and absence flags; zero native pointers escape JNI), `nativeLoadFileAsync` (UTF-8 `jbyteArray`), `nativeCommandAsync` (ASCII keywords/args), `nativeSetPropertyFlagAsync`, `nativeAbortAsyncCommand`, `nativeObserveProperty`, `nativeWaitEvent`, and `nativeWakeup` (connected to `MpvHandleOps.wakeup`).
+  - `native/natsuyume_jni.cpp`: thin synchronous JNI wrappers using `GetByteArrayRegion`, pending-exception checks, `RegisterNatives` (`javap`-verified descriptors), observe formats restricted consistently to `{NONE, FLAG, DOUBLE}`, bounded event-wait timeouts (`0.0..5.0s`, infinite `< 0.0` rejected — bounds an entered `mpv_wait_event()` call; sticky `mpv_wakeup()` preserves pre-entry wakeups, while destruction still depends on lease holders being scheduled and completing), and bounded ASCII-sanitized diagnostic command-result summaries (max 256 bytes, max 16 top-level map keys, no recursive `mpv_node` marshalling).
 - **Verification & status:** **Implemented & Verified on Linux JVM** (JDK 21, Gradle 8.13, CMake 4.5.2, `libmpv` 2.6.0 / `mpv` v0.42.0):
-  - `./gradlew check`: **93/93** passed (69 M0–M4 regression + 24 M5.1 contract/duration/coordinator/concurrency tests; 0 skipped).
-  - `./gradlew nativeIntegrationTest`: **8/8** passed against real `libnatsuyume_jni.so` and `libmpv` (0 skipped).
-  - `PlaybackCoordinatorConcurrencyTest`: **10/10** consecutive rerun passes.
-  - `cmake --build native/build-linux`: `[100%] Built target natsuyume_jni` (unchanged native sources).
+  - `./gradlew check`: **106/106** passed (93 M0–M5.1 regression + 11 `MpvHandleGateTest` + 2 `MpvRawEventAndSessionGuardsTest`; 0 skipped).
+  - `./gradlew nativeIntegrationTest`: **18/18** passed against real `libnatsuyume_jni.so` and `libmpv` (8 M3 bootstrap + 6 M5.2.2 primitive + 4 M5.2.3 behavior experiment tests; 0 skipped).
+  - `cmake --build native/build-linux`: `[100%] Built target natsuyume_jni` (zero warnings with `-Wall -Wextra -Wpedantic -Wconversion -Wshadow`).
   - Android API 25 runtime compatibility remains **unverified** (no Android NDK or `androidTarget()` configured).
-  - **Deferred / Not yet implemented:** M5.2–M5.5 (JNI command/property/event bridge, native handle lease gate, UTF-8 path encoding, `mpv_command_async`, `mpv_wait_event`, event-reader thread, `keep-open=yes` verification, EOF-outside-`Playing` handling, event-to-M4 synchronizer, real libmpv playback integration tests), runtime volume mutation, queues, playlists, `SharedFlow`/event bus, library scanning, SQLite, TagLib, persistence, gapless playback, crossfade, and UI.
+  - **Key M5.2.3 observations (`libmpv` 2.6.0 / `mpv` v0.42.0; details in `ARCHITECTURE.md`):** `loadfile replace` returned `playlist_entry_id` in `MPV_EVENT_COMMAND_REPLY` (not documented in `mpv.1.gz`, treat defensively); back-to-back `loadfile replace` skipped an unstarted entry ID; `keep-open=yes` emitted `eof-reached:true` + `pause:true` without `END_FILE`; replacing a paused file left `pause=true`.
+  - **Deferred / Not yet implemented:** M5.3–M5.5 (Kotlin event-reader thread, event-to-M4 synchronizer, property correlation policy, pause-reset policy for auto-play replacement, real libmpv playback integration tests), public `NatsuyumeEngine` playback API, runtime volume mutation, queues, playlists, `SharedFlow`/event bus, library scanning, SQLite, TagLib, persistence, gapless playback, crossfade, and UI.
 
 ## Legacy Reference
 
