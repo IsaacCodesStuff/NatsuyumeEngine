@@ -20,7 +20,6 @@ internal object MpvNativeBridge {
     const val CREATE_OK = 0
     const val CREATE_ERROR_LOCALE = -1
     const val CREATE_ERROR_MPV_NULL = -2
-    const val CREATE_ERROR_INVALID_ARG = -3
 
     private val loadLock = Any()
 
@@ -93,7 +92,7 @@ internal class JvmMpvBootstrapSession : MpvBootstrapSession {
     override fun load(): EngineResult<Unit> = MpvNativeBridge.ensureLoaded()
 
     override fun create(): EngineResult<Unit> {
-        val status = IntArray(1) { MpvNativeBridge.CREATE_ERROR_INVALID_ARG }
+        val status = IntArray(1)
         val created = MpvNativeBridge.nativeCreate(status)
         if (created != 0L) {
             synchronized(handleLock) {
@@ -118,13 +117,6 @@ internal class JvmMpvBootstrapSession : MpvBootstrapSession {
                 EngineError.Initialization(
                     message = "mpv_create() returned null while native LC_NUMERIC was compatible " +
                         "(out of memory or internal libmpv initialization error)",
-                ),
-            )
-
-            MpvNativeBridge.CREATE_ERROR_INVALID_ARG -> EngineResult.Failure(
-                EngineError.InvalidArgument(
-                    parameter = "outStatus",
-                    message = "Invalid status output buffer passed to nativeCreate",
                 ),
             )
 

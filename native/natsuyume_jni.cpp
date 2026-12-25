@@ -13,7 +13,6 @@ constexpr const char* kBridgeClassName = "com/natsuyume/engine/internal/MpvNativ
 constexpr jint kCreateOk = 0;
 constexpr jint kCreateErrorLocale = -1;
 constexpr jint kCreateErrorMpvNull = -2;
-constexpr jint kCreateErrorInvalidArg = -3;
 
 class ScopedUtfChars {
 public:
@@ -96,6 +95,7 @@ bool writeCreateStatus(JNIEnv* env, jintArray outStatus, jint status) {
 }
 
 jlong JNICALL nativeCreate(JNIEnv* env, jclass, jintArray outStatus) {
+    // Cannot write a status code into a null or zero-length array; return 0 without writing.
     if (outStatus == nullptr || env->GetArrayLength(outStatus) < 1) {
         return 0;
     }
