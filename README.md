@@ -4,12 +4,16 @@ Kotlin-first rewrite of **NatsuyumeEngine**, the local-first audio engine for Na
 
 ## Status
 
-**Milestone 0 — Project Foundation**
+**Milestone 1 — Core Types, Errors, and States**
 
 - Kotlin Multiplatform (`commonMain`, `jvmMain`) build foundation with Gradle and version catalog (`gradle/libs.versions.toml`).
 - Minimal engine identity and logging contract (`EngineInfo`, `EngineLogger`).
+- Core contracts in `commonMain`:
+  - `model/`: `TrackId`, `MediaLocation`, `PlaybackPosition`, `MediaDuration`, `TrackRef`, `Volume`.
+  - `error/`: `EngineError`, `EngineResult`.
+  - `state/`: `EngineLifecycleState`, `PlaybackState` (pure transition validators; `Ready` distinct from `Paused`, `Ready -> Paused` disallowed).
 - CMake stub for the future JNI adapter (`native/CMakeLists.txt`).
-- No playback, queue management, SQLite, or TagLib dependencies are implemented yet.
+- No playback orchestration, queue management, JNI/`libmpv` bindings, SQLite, or TagLib dependencies are implemented yet.
 
 ## Legacy Reference
 
