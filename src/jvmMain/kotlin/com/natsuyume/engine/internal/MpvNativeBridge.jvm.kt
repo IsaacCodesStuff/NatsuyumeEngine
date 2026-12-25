@@ -215,7 +215,7 @@ internal class MpvRawEvent {
  * [LibmpvBackendResource] instance, guarded by [MpvHandleGate] so native calls
  * can never overlap with `mpv_terminate_destroy()`.
  */
-internal class JvmMpvBootstrapSession : MpvBootstrapSession {
+internal class JvmMpvBootstrapSession : MpvBootstrapSession, MpvEventSource {
     private val handleGate = MpvHandleGate(
         ops = object : MpvHandleOps {
             override fun wakeup(handle: Long) {
@@ -451,7 +451,7 @@ internal class JvmMpvBootstrapSession : MpvBootstrapSession {
         return mapNativeResult(leased, op, "mpv_observe_property('$name') failed")
     }
 
-    internal fun waitEvent(
+    override fun waitEvent(
         timeoutSeconds: Double,
         outEvent: MpvRawEvent,
     ): EngineResult<Unit> {
@@ -482,7 +482,7 @@ internal class JvmMpvBootstrapSession : MpvBootstrapSession {
         }
     }
 
-    internal fun wakeup(): Boolean = handleGate.withClosingCapableHandle { leasedHandle ->
+    override fun wakeup(): Boolean = handleGate.withClosingCapableHandle { leasedHandle ->
         MpvNativeBridge.nativeWakeup(leasedHandle)
     }
 
