@@ -83,24 +83,50 @@ internal object MpvNativeBridge {
 
 /**
  * Holds at most one native `mpv_handle*` as a private [Long] for a single
- * [LibmpvBackendResource] instance.
+ * [LibmpvBackendResource] instance, guarded by [MpvHandleGate] so native calls
+ * can never overlap with `mpv_terminate_destroy()`.
  */
 internal class JvmMpvBootstrapSession : MpvBootstrapSession {
-    private val handleLock = Any()
-    private var handle: Long = 0L
+    private val handleGate = MpvHandleGate(
+        ops = object : MpvHandleOps {
+            // nativeWakeup is introduced in M5.2.2; M5.2.1 has no blocking event waits yet.
+            override fun wakeup(handle: Long) = Unit
+            override fun terminateDestroy(handle: Long) {
+                MpvNativeBridge.nativeTerminateDestroy(handle)
+            }
+        },
+    )
 
     override fun load(): EngineResult<Unit> = MpvNativeBridge.ensureLoaded()
 
     override fun create(): EngineResult<Unit> {
+        val begin = handleGate.beginCreate()
+        if (begin is EngineResult.Failure) {
+            return begin
+        }
+
         val status = IntArray(1)
-        val created = MpvNativeBridge.nativeCreate(status)
+        val created = try {
+            MpvNativeBridge.nativeCreate(status)
+        } catch (t: Throwable) {
+            handleGate.abortCreate()
+            throw t
+        }
         if (created != 0L) {
-            synchronized(handleLock) {
-                handle = created
+            val activated = handleGate.finishCreate(created)
+            if (!activated) {
+                return EngineResult.Failure(
+                    EngineError.InvalidState(
+                        currentState = "Closing",
+                        operation = "create",
+                        message = "libmpv handle creation completed after destruction began",
+                    ),
+                )
             }
             return EngineResult.Success(Unit)
         }
 
+        handleGate.abortCreate()
         return when (status[0]) {
             MpvNativeBridge.CREATE_ERROR_LOCALE -> {
                 val currentLocale = MpvNativeBridge.nativeGetLcNumeric()
@@ -129,18 +155,13 @@ internal class JvmMpvBootstrapSession : MpvBootstrapSession {
     }
 
     override fun setOption(name: String, value: String): EngineResult<Unit> {
-        val activeHandle = synchronized(handleLock) { handle }
-        if (activeHandle == 0L) {
-            return EngineResult.Failure(
-                EngineError.InvalidState(
-                    currentState = "NoHandle",
-                    operation = "mpv_set_option_string:$name",
-                    message = "Cannot set option '$name' without an active libmpv handle",
-                ),
-            )
+        val leased = handleGate.withActiveHandle("mpv_set_option_string:$name") { activeHandle ->
+            MpvNativeBridge.nativeSetOptionString(activeHandle, name, value)
         }
-
-        val rc = MpvNativeBridge.nativeSetOptionString(activeHandle, name, value)
+        val rc = when (leased) {
+            is EngineResult.Failure -> return leased
+            is EngineResult.Success -> leased.value
+        }
         if (rc < 0) {
             val detail = MpvNativeBridge.nativeErrorString(rc)
             return EngineResult.Failure(
@@ -155,18 +176,13 @@ internal class JvmMpvBootstrapSession : MpvBootstrapSession {
     }
 
     override fun initialize(): EngineResult<Unit> {
-        val activeHandle = synchronized(handleLock) { handle }
-        if (activeHandle == 0L) {
-            return EngineResult.Failure(
-                EngineError.InvalidState(
-                    currentState = "NoHandle",
-                    operation = "mpv_initialize",
-                    message = "Cannot initialize libmpv without an active handle",
-                ),
-            )
+        val leased = handleGate.withActiveHandle("mpv_initialize") { activeHandle ->
+            MpvNativeBridge.nativeInitialize(activeHandle)
         }
-
-        val rc = MpvNativeBridge.nativeInitialize(activeHandle)
+        val rc = when (leased) {
+            is EngineResult.Failure -> return leased
+            is EngineResult.Success -> leased.value
+        }
         if (rc < 0) {
             val detail = MpvNativeBridge.nativeErrorString(rc)
             return EngineResult.Failure(
@@ -181,13 +197,6 @@ internal class JvmMpvBootstrapSession : MpvBootstrapSession {
     }
 
     override fun destroy() {
-        val toDestroy = synchronized(handleLock) {
-            val current = handle
-            handle = 0L
-            current
-        }
-        if (toDestroy != 0L) {
-            MpvNativeBridge.nativeTerminateDestroy(toDestroy)
-        }
+        handleGate.destroy()
     }
 }
