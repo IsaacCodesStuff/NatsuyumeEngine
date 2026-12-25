@@ -4,10 +4,13 @@ import com.natsuyume.engine.error.EngineError
 import com.natsuyume.engine.error.EngineResult
 import com.natsuyume.engine.internal.EngineResource
 import com.natsuyume.engine.internal.LifecycleMonitor
+import com.natsuyume.engine.internal.PlaybackStateStore
 import com.natsuyume.engine.internal.createDefaultEngineResources
 import com.natsuyume.engine.logging.LogLevel
 import com.natsuyume.engine.model.EngineConfig
 import com.natsuyume.engine.state.EngineLifecycleState
+import com.natsuyume.engine.state.PlaybackSnapshot
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Owns the lifecycle and internal resources of a single NatsuyumeEngine instance.
@@ -35,6 +38,11 @@ class NatsuyumeEngine internal constructor(
     private var callbackOwner: Any? = null
     private val attemptedResources: MutableList<EngineResource> = mutableListOf()
 
+    internal val stateStore: PlaybackStateStore = PlaybackStateStore(
+        monitor = monitor,
+        lifecycleStateProvider = { state },
+    )
+
     /**
      * Narrowly scoped internal hook invoked outside [monitor] immediately after a concurrent
      * [shutdown] registers its wait request. Used by concurrency tests to establish ordering
@@ -45,7 +53,11 @@ class NatsuyumeEngine internal constructor(
     val lifecycleState: EngineLifecycleState
         get() = monitor.withLock { state }
 
+    val playbackSnapshot: StateFlow<PlaybackSnapshot>
+        get() = stateStore.snapshot
+
     fun initialize(): EngineResult<Unit> {
+        var shouldPublish = false
         val earlyFailure = monitor.withLock<EngineResult<Unit>?> {
             val reentrant = reentrancyFailureLocked("initialize")
             if (reentrant != null) {
@@ -59,12 +71,15 @@ class NatsuyumeEngine internal constructor(
                     ),
                 )
             } else {
-                transitionToLocked(EngineLifecycleState.Initializing)
+                shouldPublish = transitionToLocked(EngineLifecycleState.Initializing)
                 null
             }
         }
         if (earlyFailure != null) {
             return earlyFailure
+        }
+        if (shouldPublish) {
+            stateStore.publishLatest()
         }
 
         val currentThread = monitor.currentThread()
@@ -99,8 +114,9 @@ class NatsuyumeEngine internal constructor(
                 }
             }
         } catch (t: Throwable) {
+            var shouldPublishRollback = false
             val toRelease = monitor.withLock {
-                if (shutdownRequested) {
+                shouldPublishRollback = if (shutdownRequested) {
                     transitionToLocked(EngineLifecycleState.ShuttingDown)
                 } else {
                     transitionToLocked(
@@ -116,11 +132,21 @@ class NatsuyumeEngine internal constructor(
                 drainAttemptedResourcesLocked()
             }
 
+            var finalizedPublish = false
             try {
-                releaseAll(toRelease, primaryThrowable = t)
+                try {
+                    if (shouldPublishRollback) {
+                        stateStore.publishLatest()
+                    }
+                } finally {
+                    releaseAll(toRelease, primaryThrowable = t)
+                }
             } finally {
                 monitor.withLock {
-                    finalizeAfterCleanupLocked()
+                    finalizedPublish = finalizeAfterCleanupLocked()
+                }
+                if (finalizedPublish) {
+                    stateStore.publishLatest()
                 }
             }
             throw t
@@ -128,10 +154,11 @@ class NatsuyumeEngine internal constructor(
 
         var toRelease: List<EngineResource> = emptyList()
         var needsRollback = false
+        var shouldPublishOutcome = false
 
         monitor.withLock {
             if (initFailure != null) {
-                if (shutdownRequested) {
+                shouldPublishOutcome = if (shutdownRequested) {
                     transitionToLocked(EngineLifecycleState.ShuttingDown)
                 } else {
                     transitionToLocked(EngineLifecycleState.Failed(initFailure))
@@ -140,28 +167,43 @@ class NatsuyumeEngine internal constructor(
                 toRelease = drainAttemptedResourcesLocked()
                 needsRollback = true
             } else if (shutdownRequested) {
-                transitionToLocked(EngineLifecycleState.ShuttingDown)
+                shouldPublishOutcome = transitionToLocked(EngineLifecycleState.ShuttingDown)
                 cleanupInProgress = true
                 toRelease = drainAttemptedResourcesLocked()
                 needsRollback = true
             } else {
-                transitionToLocked(EngineLifecycleState.Ready)
+                shouldPublishOutcome = transitionToLocked(EngineLifecycleState.Ready)
                 monitor.signalAll()
             }
         }
 
         if (!needsRollback) {
+            if (shouldPublishOutcome) {
+                stateStore.publishLatest()
+            }
             logIfEnabled(LogLevel.INFO, "Engine initialized")
             return EngineResult.Success(Unit)
         }
 
-        val cleanup = try {
-            releaseAll(toRelease, primaryThrowable = null)
+        var finalizedPublish = false
+        var cleanupOutcome: CleanupOutcome? = null
+        try {
+            try {
+                if (shouldPublishOutcome) {
+                    stateStore.publishLatest()
+                }
+            } finally {
+                cleanupOutcome = releaseAll(toRelease, primaryThrowable = null)
+            }
         } finally {
             monitor.withLock {
-                finalizeAfterCleanupLocked()
+                finalizedPublish = finalizeAfterCleanupLocked()
+            }
+            if (finalizedPublish) {
+                stateStore.publishLatest()
             }
         }
+        val cleanup = checkNotNull(cleanupOutcome)
 
         if (cleanup.firstThrown != null) {
             if (initFailure != null) {
@@ -193,6 +235,8 @@ class NatsuyumeEngine internal constructor(
         var waitHook: (() -> Unit)? = null
         var toRelease: List<EngineResource> = emptyList()
         var ownsCleanup = false
+        var shouldPublishShutdown = false
+        var publishOnEarlyReturn = false
 
         val earlyResult = monitor.withLock<EngineResult<Unit>?> {
             val reentrant = reentrancyFailureLocked("shutdown")
@@ -202,7 +246,8 @@ class NatsuyumeEngine internal constructor(
                 when (state) {
                     EngineLifecycleState.Uninitialized -> {
                         shutdownRequested = true
-                        transitionToLocked(EngineLifecycleState.Shutdown)
+                        shouldPublishShutdown = transitionToLocked(EngineLifecycleState.Shutdown)
+                        publishOnEarlyReturn = shouldPublishShutdown
                         monitor.signalAll()
                         EngineResult.Success(Unit)
                     }
@@ -217,7 +262,7 @@ class NatsuyumeEngine internal constructor(
                     EngineLifecycleState.Ready -> {
                         shutdownRequested = true
                         cleanupInProgress = true
-                        transitionToLocked(EngineLifecycleState.ShuttingDown)
+                        shouldPublishShutdown = transitionToLocked(EngineLifecycleState.ShuttingDown)
                         toRelease = drainAttemptedResourcesLocked()
                         ownsCleanup = true
                         null
@@ -231,7 +276,7 @@ class NatsuyumeEngine internal constructor(
                         } else {
                             shutdownRequested = true
                             cleanupInProgress = true
-                            transitionToLocked(EngineLifecycleState.ShuttingDown)
+                            shouldPublishShutdown = transitionToLocked(EngineLifecycleState.ShuttingDown)
                             toRelease = drainAttemptedResourcesLocked()
                             ownsCleanup = true
                         }
@@ -245,12 +290,16 @@ class NatsuyumeEngine internal constructor(
                     }
 
                     EngineLifecycleState.Shutdown -> {
+                        publishOnEarlyReturn = true
                         EngineResult.Success(Unit)
                     }
                 }
             }
         }
         if (earlyResult != null) {
+            if (publishOnEarlyReturn) {
+                stateStore.publishLatest()
+            }
             return earlyResult
         }
 
@@ -267,17 +316,30 @@ class NatsuyumeEngine internal constructor(
             monitor.withLock {
                 monitor.awaitUntil { state === EngineLifecycleState.Shutdown }
             }
+            stateStore.publishLatest()
             return EngineResult.Success(Unit)
         }
 
         check(ownsCleanup)
-        val cleanup = try {
-            releaseAll(toRelease, primaryThrowable = null)
+        var finalizedPublish = false
+        var cleanupOutcome: CleanupOutcome? = null
+        try {
+            try {
+                if (shouldPublishShutdown) {
+                    stateStore.publishLatest()
+                }
+            } finally {
+                cleanupOutcome = releaseAll(toRelease, primaryThrowable = null)
+            }
         } finally {
             monitor.withLock {
-                finalizeAfterCleanupLocked()
+                finalizedPublish = finalizeAfterCleanupLocked()
+            }
+            if (finalizedPublish) {
+                stateStore.publishLatest()
             }
         }
+        val cleanup = checkNotNull(cleanupOutcome)
 
         if (cleanup.firstThrown != null) {
             throw cleanup.firstThrown
@@ -339,15 +401,18 @@ class NatsuyumeEngine internal constructor(
         )
     }
 
-    private fun finalizeAfterCleanupLocked() {
+    private fun finalizeAfterCleanupLocked(): Boolean {
         cleanupInProgress = false
+        var changed = false
         if (state === EngineLifecycleState.ShuttingDown) {
-            transitionToLocked(EngineLifecycleState.Shutdown)
+            changed = transitionToLocked(EngineLifecycleState.Shutdown)
         } else if (state is EngineLifecycleState.Failed && shutdownRequested) {
-            transitionToLocked(EngineLifecycleState.ShuttingDown)
-            transitionToLocked(EngineLifecycleState.Shutdown)
+            val toShuttingDown = transitionToLocked(EngineLifecycleState.ShuttingDown)
+            val toShutdown = transitionToLocked(EngineLifecycleState.Shutdown)
+            changed = toShuttingDown || toShutdown
         }
         monitor.signalAll()
+        return changed
     }
 
     private fun drainAttemptedResourcesLocked(): List<EngineResource> {
@@ -356,11 +421,13 @@ class NatsuyumeEngine internal constructor(
         return drained
     }
 
-    private fun transitionToLocked(next: EngineLifecycleState) {
+    private fun transitionToLocked(next: EngineLifecycleState): Boolean {
         check(state.canTransitionTo(next)) {
             "Invalid lifecycle transition from ${stateLabel(state)} to ${stateLabel(next)}"
         }
+        val changed = stateStore.onLifecycleChangedLocked(next)
         state = next
+        return changed
     }
 
     private fun reentrancyFailureLocked(operation: String): EngineResult.Failure? {

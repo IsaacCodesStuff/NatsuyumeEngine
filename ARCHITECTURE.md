@@ -38,8 +38,9 @@ NatsuyumeEngine-Kotlin/
 - Engine identity, domain models, and state contracts.
 - Logging interfaces (`EngineLogger`) and platform-agnostic helpers.
 - Engine lifecycle (`NatsuyumeEngine`, `EngineResource`, `LifecycleMonitor`).
+- Playback state and snapshots (`PlaybackSnapshot`, `PlaybackStateStore`, `StateUpdateResult`).
 - Backend bootstrap resource (`LibmpvBackendResource`, `MpvBootstrapSession`), locale-independent volume formatting, and ASCII validation. No raw native pointers cross into `commonMain`.
-- Playback/queue/library business logic (future milestones).
+- Playback commands/queue/library business logic (future milestones).
 
 ### Platform-Specific (`jvmMain` / future `androidMain`)
 
@@ -88,6 +89,32 @@ Accordingly, the host/launcher locale contract is retained as an **accepted arch
   - `mpv_set_option_string()` or `mpv_initialize()` failure → `EngineError.Backend` (preserving exact `mpv_error` code and `mpv_error_string`)
   - `mpv_terminate_destroy()` returns `void`; no fabricated teardown error code
   - Unexpected JNI/JVM exceptions propagate under M2's lifecycle precedence rules
+
+## Playback State & Snapshot Publication (Milestone 4)
+
+- **Single authoritative owners:**
+  - `NatsuyumeEngine.state` remains the sole mutable `EngineLifecycleState`, guarded by `NatsuyumeEngine.monitor`.
+  - `PlaybackStateStore` (`commonMain/internal/`) is the sole authoritative owner of `playbackState`, `activeGeneration`, and snapshot version commits. It shares `NatsuyumeEngine.monitor` and reads the authoritative lifecycle state via `lifecycleStateProvider` strictly while holding `monitor`.
+- **Snapshot model (`PlaybackSnapshot`):**
+  - Immutable `data class` containing `lifecycleState` and `playbackState` only. Track identity, position, duration, and playback errors live solely inside `playbackState`; static `initialVolume` remains on `EngineConfig`.
+  - Initial value at construction is `PlaybackSnapshot(EngineLifecycleState.Uninitialized, PlaybackState.Idle)` with generation `0L` and snapshot version `0L`.
+- **Read-only `StateFlow` exposure:**
+  - `NatsuyumeEngine.playbackSnapshot` exposes a read-only `StateFlow<PlaybackSnapshot>` backed by an internal `SnapshotStateFlow` adapter wrapping `StateFlow<VersionedSnapshot>`.
+  - `@OptIn(ExperimentalForInheritanceCoroutinesApi::class)` is confined solely to the private `SnapshotStateFlow` class (no `InternalCoroutinesApi` or `SharedFlow` usage, no `MutableStateFlow` leakage).
+  - `SnapshotStateFlow` preserves immediate initial delivery, `replayCache = listOf(value)`, equality-based conflation, independent multi-collector delivery, and cooperative cancellation via the underlying `MutableStateFlow.collect`.
+- **Versioned CAS publication:**
+  - Snapshot versions increment strictly under `monitor` and only when the snapshot actually changes (`nextSnapshot != latestSnapshot.snapshot`).
+  - `publishLatest()` runs strictly **outside** `monitor` using `MutableStateFlow.compareAndSet` on `VersionedSnapshot(version, snapshot)`, preventing ABA and ensuring an older snapshot can never overwrite a newer one.
+  - Because `monitor` is never held during publication and no extra publication lock or mutable `publishing` flag exists, reentrant `Unconfined` collectors cannot deadlock or lose nested `N+1` publications.
+  - Explicit `check(...)` guards prevent `Long.MAX_VALUE` overflow before mutating `activeGeneration`, `latestSnapshot`, or `playbackState`.
+  - Normal coroutine collector exceptions and cancellations are isolated inside the collector coroutine by `kotlinx.coroutines`; genuine publication-side failures surface without speculative suppression wrappers, while `try/finally` keeps `releaseAll()` and `finalizeAfterCleanupLocked()` running.
+- **Generation-token semantics & lifecycle integration:**
+  - `activeGeneration` identifies a playback session rather than a `TrackId`.
+  - `beginLoading(track)` requires `Ready`, validates M1 `canTransitionTo(Loading)`, allocates a new generation even for the same `TrackId`, and returns `EngineResult<Long>`.
+  - `transitionTo(expectedGeneration, next)` returns `StateUpdateResult` (`Applied`, `IgnoredStale`, `Rejected`), rejects direct `Loading`, validates M1 `canTransitionTo` and track identity, and increments generation when ending a non-`Idle` session via `PlaybackState.Idle`.
+  - `updatePosition(expectedGeneration, position)` allows non-clamped same-state data updates only in `Ready`, `Playing`, and `Paused` without changing the state kind or generation.
+  - When lifecycle leaves `Ready`, `onLifecycleChangedLocked(next)` resets non-`Idle` playback state to `Idle` and increments generation once (never repeatedly across consecutive already-idle transitions or repeated `shutdown()` calls). Init failure before playback begins leaves generation at `0L`.
+  - M4 excludes playback commands, queues, native event polling/callbacks, `SharedFlow`, persistence, scanning, Compose UI, and Android NDK integration.
 
 ## Android API 25 Compatibility Analysis
 
