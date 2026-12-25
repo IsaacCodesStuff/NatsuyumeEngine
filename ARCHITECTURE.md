@@ -39,8 +39,9 @@ NatsuyumeEngine-Kotlin/
 - Logging interfaces (`EngineLogger`) and platform-agnostic helpers.
 - Engine lifecycle (`NatsuyumeEngine`, `EngineResource`, `LifecycleMonitor`).
 - Playback state and snapshots (`PlaybackSnapshot`, `PlaybackStateStore`, `StateUpdateResult`).
+- Internal playback backend boundary and serialized command coordinator (`PlaybackBackend`, `PlaybackCommand`, `BackendEvent`, `EndReason`, `BackendEventListener`, `PlaybackCoordinator`).
 - Backend bootstrap resource (`LibmpvBackendResource`, `MpvBootstrapSession`), locale-independent volume formatting, and ASCII validation. No raw native pointers cross into `commonMain`.
-- Playback commands/queue/library business logic (future milestones).
+- Real backend event interpretation, queue, and library business logic (future milestones).
 
 ### Platform-Specific (`jvmMain` / future `androidMain`)
 
@@ -113,8 +114,26 @@ Accordingly, the host/launcher locale contract is retained as an **accepted arch
   - `beginLoading(track)` requires `Ready`, validates M1 `canTransitionTo(Loading)`, allocates a new generation even for the same `TrackId`, and returns `EngineResult<Long>`.
   - `transitionTo(expectedGeneration, next)` returns `StateUpdateResult` (`Applied`, `IgnoredStale`, `Rejected`), rejects direct `Loading`, validates M1 `canTransitionTo` and track identity, and increments generation when ending a non-`Idle` session via `PlaybackState.Idle`.
   - `updatePosition(expectedGeneration, position)` allows non-clamped same-state data updates only in `Ready`, `Playing`, and `Paused` without changing the state kind or generation.
+  - `updateDuration(expectedGeneration, duration)` allows same-state `TrackRef.duration` updates in `Loading`, `Ready`, `Playing`, and `Paused` without changing the state kind or generation, and skips snapshot version bumps and publication when the duration is unchanged.
+  - `currentContext()` reads `lifecycleState`, `playbackState`, and `activeGeneration` atomically under `monitor`.
   - When lifecycle leaves `Ready`, `onLifecycleChangedLocked(next)` resets non-`Idle` playback state to `Idle` and increments generation once (never repeatedly across consecutive already-idle transitions or repeated `shutdown()` calls). Init failure before playback begins leaves generation at `0L`.
-  - M4 excludes playback commands, queues, native event polling/callbacks, `SharedFlow`, persistence, scanning, Compose UI, and Android NDK integration.
+
+## Playback Backend Contract & Command Coordinator (Milestone 5.1)
+
+- **Implemented & Verified (`commonMain/internal/` & `commonTest/internal/`):**
+  - `PlaybackBackend` exposes a minimal synchronous submission contract (`submit(requestId, command): EngineResult<Unit>`) and single-listener observation registration (`setEventListener(listener: BackendEventListener?)`). It exposes zero native handles, pointers, or JNI types.
+  - `PlaybackCommand` encodes approved M5 defaults: `Load(generation, track, autoPlay = true)`, `Play(generation)`, `Pause(generation)`, `Stop(generation)`, and `Seek(generation, position, exact = true)`.
+  - `BackendEvent` models typed observations and async replies honestly: `CommandCompleted` carries the caller-assigned positive `requestId` (never `0L`); `FileStarted` and `FileEnded` carry an optional opaque backend-assigned `entryId` (without assuming `loadfile` synchronously returns one); property/lifecycle events without backend entry IDs carry none. `FileEnded(EndReason.ERROR, ...)` requires a non-null `EngineError`.
+  - `PlaybackCoordinator` provides non-suspending serialized command submission (`load`, `play`, `pause`, `stop`, `seek`) plus idempotent `close()` against M4's `PlaybackStateStore`:
+    - Uses a leaf-lock (`commandLock`) single-owner slot (`commandInFlight` / `commandOwner` / `closing` / `closed`) so **zero locks** are held while invoking `PlaybackStateStore`, `NatsuyumeEngine.monitor`, `StateFlow` publication callbacks, or `PlaybackBackend.submit()`.
+    - Preserves strict ordering between `beginLoading()` generation allocation and `PlaybackBackend.submit()`, allocates positive `requestId`s only for submissions reaching the backend, and guards `Long.MAX_VALUE` overflow before mutating M4 state.
+    - Submission success never fabricates playback state transitions. Failed `load()` submission after generation allocation transitions that generation to `PlaybackState.Failed(track, error)` (safely ignored if shutdown raced or generation moved on); unexpected thrown exceptions attempt rollback to `PlaybackState.Idle` without fabricating an `EngineError` and rethrow untouched (with self-suppression protection).
+    - `pause()` while `PlaybackState.Ready` returns `EngineError.InvalidState` without submitting; `stop()` while `PlaybackState.Idle` returns `EngineResult.Success(Unit)` without submitting; non-`Ready` lifecycle states reject all commands with `EngineError.InvalidState`.
+    - Reentrant command or `close()` calls from the active command owner thread return `EngineError.InvalidState` without deadlocking.
+  - `FakePlaybackBackend` (in `commonTest`) provides thread-safe command recording, configurable submission results, and immediate or queued delayed event delivery without mutating `PlaybackStateStore`.
+- **Deferred / Not yet implemented:**
+  - M5.2–M5.5: JNI command/property/event functions, native handle lease gate, UTF-8 path encoding, `mpv_command_async`, `mpv_wait_event`, dedicated event-reader thread, `keep-open=yes` verification, EOF-outside-`Playing` handling without weakening M1 transitions, event-to-M4 synchronization, public `NatsuyumeEngine` playback methods, and real libmpv playback integration tests.
+  - Runtime volume changes, queues, playlists, `SharedFlow`, persistence, scanning, gapless playback, crossfade, Compose UI, and Android NDK integration.
 
 ## Android API 25 Compatibility Analysis
 

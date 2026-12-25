@@ -4,7 +4,7 @@ Kotlin-first rewrite of **NatsuyumeEngine**, the local-first audio engine for Na
 
 ## Status
 
-**Milestone 4 — Playback State and Snapshots (Linux JVM)**
+**Milestone 5.1 — Playback Backend Contract, Fake Backend, and Command Coordinator (Linux JVM)**
 
 - Kotlin Multiplatform (`commonMain`, `jvmMain`) build foundation with Gradle (`8.13`) and version catalog (`gradle/libs.versions.toml`).
 - Minimal engine identity and logging contract (`EngineInfo`, `EngineLogger`).
@@ -24,18 +24,24 @@ Kotlin-first rewrite of **NatsuyumeEngine**, the local-first audio engine for Na
   - `native/`: CMake-built C++17 shared library (`libnatsuyume_jni.so`) exposing only `JNI_OnLoad`, using `RegisterNatives` (`JNI_VERSION_1_6`) with `javap`-verified descriptors, `static_assert(sizeof(Fn) == sizeof(void*))` in `toFnPtr()`, `PkgConfig` (`mpv`), `mpv_set_option_string()`, atomic `nativeCreate([I)J` failure-status reporting (`CREATE_OK`, `CREATE_ERROR_LOCALE`, `CREATE_ERROR_MPV_NULL`), zero native threads, zero callbacks, and **no `setlocale()` mutation**.
   - **Host locale requirement (accepted architectural restriction):** On Linux JVM, the host process must launch with `LC_NUMERIC=C` (or `POSIX`). Thread-local `newlocale()`/`uselocale()` does not satisfy `libmpv` 2.6.0 (`mpv_create()` still fails and `libmpv` creates background threads via `pthread_create`). Incompatible locales return `EngineError.Initialization`. Setting `LC_NUMERIC=C` preserves Java's `Locale.getDefault()`.
   - Bootstrap options (set via `mpv_set_option_string()` before `mpv_initialize()`): `vo=null`, `vid=no`, `audio-display=no`, and `volume=<0..100>` converted from `EngineConfig.initialVolume`.
-- Playback state and snapshots (Milestone 4):
+- Playback state and snapshots (Milestone 4, preserved with M5.1 `updateDuration` / `currentContext` additions):
   - `state/PlaybackSnapshot.kt`: immutable `data class` containing `lifecycleState` and `playbackState` only (no redundant track, position, duration, volume, or generation fields).
   - `internal/PlaybackStateStore.kt`: single authoritative owner of `playbackState`, session generation tokens (`Long`), and versioned snapshot publication (`VersionedSnapshot` + `MutableStateFlow.compareAndSet` loop executed strictly outside `NatsuyumeEngine.monitor`).
   - `NatsuyumeEngine.state` remains the sole authoritative `EngineLifecycleState`; `NatsuyumeEngine.playbackSnapshot` exposes a read-only `StateFlow<PlaybackSnapshot>` through an internal adapter (`@OptIn(ExperimentalForInheritanceCoroutinesApi::class)` scoped solely to `SnapshotStateFlow`).
-  - Internal generation-aware mutation API (`beginLoading`, `transitionTo`, `updatePosition`) with explicit `StateUpdateResult` (`Applied`, `IgnoredStale`, `Rejected`), M1 transition enforcement, track-identity validation, and `Long.MAX_VALUE` overflow guards.
+  - Internal generation-aware mutation API (`beginLoading`, `transitionTo`, `updatePosition`, `updateDuration`) and atomic read helper (`currentContext`) with explicit `StateUpdateResult` (`Applied`, `IgnoredStale`, `Rejected`), M1 transition enforcement, track-identity validation, and `Long.MAX_VALUE` overflow guards.
   - Leaving `EngineLifecycleState.Ready` resets playback state to `Idle` and invalidates an active generation once (never repeatedly across already-idle transitions or repeated `shutdown()` calls).
+- Playback backend contract, fake backend, and command coordinator (Milestone 5.1):
+  - `commonMain/internal/PlaybackBackend.kt`: minimal `internal` playback boundary defining `PlaybackCommand` (`Load` defaulting to `autoPlay = true`, `Play`, `Pause`, `Stop`, `Seek` defaulting to `exact = true`), `EndReason`, typed `BackendEvent` observations (with honest `requestId` and optional opaque `entryId` correlation; no assumption that `loadfile` returns an entry ID), `BackendEventListener`, and `PlaybackBackend`. No raw native pointers, `Long` handles, or JNI types cross this boundary.
+  - `commonMain/internal/PlaybackCoordinator.kt`: non-suspending `internal` command coordinator serializing `load`/`play`/`pause`/`stop`/`seek` submissions and `close()` against M4's `PlaybackStateStore` via a leaf-lock single-owner slot (`commandLock` is never held across `PlaybackStateStore`, `Engine` monitor, `StateFlow` publication, or `PlaybackBackend.submit`). Submission success never fabricates playback state transitions; `pause()` in `Ready` returns `EngineError.InvalidState`; `stop()` in `Idle` is an idempotent no-op.
+  - `commonTest/internal/FakePlaybackBackend.kt`: deterministic test double recording submitted commands, simulating failures/delays, and injecting `BackendEvent`s explicitly without mutating `PlaybackStateStore`.
+  - No public playback methods are exposed on `NatsuyumeEngine` yet (deferred until M5.2–M5.4 wire the real libmpv backend).
 - **Verification & status:** **Implemented & Verified on Linux JVM** (JDK 21, Gradle 8.13, CMake 4.5.2, `libmpv` 2.6.0 / `mpv` v0.42.0):
-  - `./gradlew check`: **69/69** passed (36 M0–M2 regression + 11 M3 backend unit + 22 M4 state/snapshot/concurrency tests; 0 skipped).
+  - `./gradlew check`: **93/93** passed (69 M0–M4 regression + 24 M5.1 contract/duration/coordinator/concurrency tests; 0 skipped).
   - `./gradlew nativeIntegrationTest`: **8/8** passed against real `libnatsuyume_jni.so` and `libmpv` (0 skipped).
+  - `PlaybackCoordinatorConcurrencyTest`: **10/10** consecutive rerun passes.
   - `cmake --build native/build-linux`: `[100%] Built target natsuyume_jni` (unchanged native sources).
   - Android API 25 runtime compatibility remains **unverified** (no Android NDK or `androidTarget()` configured).
-  - Playback commands, queues, native event polling/callbacks, `SharedFlow`/event bus, library scanning, SQLite, TagLib, persistence, and UI are **not implemented** (deferred to later milestones).
+  - **Deferred / Not yet implemented:** M5.2–M5.5 (JNI command/property/event bridge, native handle lease gate, UTF-8 path encoding, `mpv_command_async`, `mpv_wait_event`, event-reader thread, `keep-open=yes` verification, EOF-outside-`Playing` handling, event-to-M4 synchronizer, real libmpv playback integration tests), runtime volume mutation, queues, playlists, `SharedFlow`/event bus, library scanning, SQLite, TagLib, persistence, gapless playback, crossfade, and UI.
 
 ## Legacy Reference
 

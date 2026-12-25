@@ -2,6 +2,7 @@ package com.natsuyume.engine.internal
 
 import com.natsuyume.engine.error.EngineError
 import com.natsuyume.engine.error.EngineResult
+import com.natsuyume.engine.model.MediaDuration
 import com.natsuyume.engine.model.PlaybackPosition
 import com.natsuyume.engine.model.TrackRef
 import com.natsuyume.engine.state.EngineLifecycleState
@@ -68,7 +69,25 @@ internal class PlaybackStateStore internal constructor(
 
     val snapshot: StateFlow<PlaybackSnapshot> = SnapshotStateFlow(_versioned)
 
+    internal data class PlaybackContext(
+        val lifecycleState: EngineLifecycleState,
+        val playbackState: PlaybackState,
+        val activeGeneration: Long,
+    )
+
     internal fun currentGeneration(): Long = monitor.withLock { activeGeneration }
+
+    /**
+     * Reads the authoritative lifecycle state, playback state, and session generation
+     * atomically while holding [monitor].
+     */
+    internal fun currentContext(): PlaybackContext = monitor.withLock {
+        PlaybackContext(
+            lifecycleState = lifecycleStateProvider(),
+            playbackState = playbackState,
+            activeGeneration = activeGeneration,
+        )
+    }
 
     /**
      * Records an authoritative Engine lifecycle transition while [monitor] is held.
@@ -245,6 +264,65 @@ internal class PlaybackStateStore internal constructor(
                         currentState = playbackLabel(current),
                         operation = "updatePosition",
                         message = "Cannot update playback position while playback state is ${playbackLabel(current)}",
+                    ),
+                )
+            }
+            shouldPublish = commitIfChangedLocked(
+                lifecycleState = lifecycle,
+                nextPlaybackState = nextState,
+                nextGeneration = activeGeneration,
+            )
+            StateUpdateResult.Applied
+        }
+        if (shouldPublish) {
+            publishLatest()
+        }
+        return result
+    }
+
+    /**
+     * Updates the active track's [MediaDuration] within [PlaybackState.Loading],
+     * [PlaybackState.Ready], [PlaybackState.Playing], or [PlaybackState.Paused]
+     * without changing the playback state kind or incrementing [activeGeneration].
+     *
+     * Identical duration values do not increment the snapshot version or publish a
+     * redundant snapshot.
+     */
+    internal fun updateDuration(
+        expectedGeneration: Long,
+        duration: MediaDuration,
+    ): StateUpdateResult {
+        var shouldPublish = false
+        val result = monitor.withLock {
+            val lifecycle = lifecycleStateProvider()
+            if (lifecycle !== EngineLifecycleState.Ready) {
+                return@withLock StateUpdateResult.Rejected(
+                    EngineError.InvalidState(
+                        currentState = lifecycleLabel(lifecycle),
+                        operation = "updateDuration",
+                        message = "Cannot update media duration while Engine lifecycle is ${lifecycleLabel(lifecycle)}",
+                    ),
+                )
+            }
+            if (expectedGeneration != activeGeneration) {
+                return@withLock StateUpdateResult.IgnoredStale(
+                    expectedGeneration = expectedGeneration,
+                    activeGeneration = activeGeneration,
+                )
+            }
+            val nextState = when (val current = playbackState) {
+                is PlaybackState.Loading -> current.copy(track = current.track.copy(duration = duration))
+                is PlaybackState.Ready -> current.copy(track = current.track.copy(duration = duration))
+                is PlaybackState.Playing -> current.copy(track = current.track.copy(duration = duration))
+                is PlaybackState.Paused -> current.copy(track = current.track.copy(duration = duration))
+                PlaybackState.Idle,
+                is PlaybackState.Ended,
+                is PlaybackState.Failed,
+                -> return@withLock StateUpdateResult.Rejected(
+                    EngineError.InvalidState(
+                        currentState = playbackLabel(current),
+                        operation = "updateDuration",
+                        message = "Cannot update media duration while playback state is ${playbackLabel(current)}",
                     ),
                 )
             }
