@@ -149,7 +149,7 @@ internal class MpvPlaybackEventInterpreter(
     private data class ActiveEntry(
         val generation: Long,
         val overflowEpoch: Long,
-        val track: TrackRef,
+        var track: TrackRef,
         val autoPlay: Boolean,
         var phase: EntryPhase,
         var entryId: Long? = null,
@@ -1353,10 +1353,25 @@ internal class MpvPlaybackEventInterpreter(
                 if (!acquireStoreActionLease(action.overflowEpoch, action.generation)) {
                     return
                 }
+                var applied = false
                 try {
-                    stateStore.updateDuration(action.generation, action.duration)
+                    applied = stateStore.updateDuration(action.generation, action.duration) is StateUpdateResult.Applied
                 } finally {
-                    releaseStoreActionLease()
+                    releaseStoreActionLease {
+                        if (applied &&
+                            health !== InterpreterHealth.ReaderFailed &&
+                            health !== InterpreterHealth.Stopped
+                        ) {
+                            val current = activeEntry
+                            if (current != null &&
+                                current.generation == action.generation &&
+                                current.overflowEpoch == action.overflowEpoch &&
+                                current.overflowEpoch == overflowEpoch
+                            ) {
+                                current.track = current.track.copy(duration = action.duration)
+                            }
+                        }
+                    }
                 }
             }
         }

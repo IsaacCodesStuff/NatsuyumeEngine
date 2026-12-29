@@ -1626,4 +1626,95 @@ class MpvPlaybackEventInterpreterTest {
         assertEquals(InterpreterHealth.DegradedOverflow, interpreter.diagnostics().health)
         assertEquals(21L, interpreter.diagnostics().overflowEpoch)
     }
+
+    @Test
+    fun durationSurvivesPlayingPausedPlayingAndEndedTransitions() {
+        val h = Harness()
+        val gen = startAndLoad(h, reqId = 1L, track = trackA, entryId = 900L)
+        h.interpreter.onEvent(propFlag("pause", false))
+        assertEquals(PlaybackState.Playing(trackA, PlaybackPosition.ZERO), h.state())
+
+        // Populate duration via correlated GET_PROPERTY_REPLY.
+        h.interpreter.registerPendingGetProperty(requestId = 50L, generation = gen, propertyName = "duration")
+        h.interpreter.onEvent(getPropertyReply(50L, "duration", MpvNativeBridge.MPV_FORMAT_DOUBLE, doubleValue = 123.45))
+        val expectedDuration = MediaDuration(123_450L)
+        val playingWithDuration = assertIs<PlaybackState.Playing>(h.state())
+        assertEquals(expectedDuration, playingWithDuration.track.duration)
+
+        // Playing -> Paused must preserve duration.
+        h.interpreter.onEvent(propFlag("pause", true))
+        val eofQuery = h.submittedQueries.single()
+        h.interpreter.onEvent(
+            getPropertyReply(eofQuery.requestId, "eof-reached", MpvNativeBridge.MPV_FORMAT_FLAG, flagValue = false),
+        )
+        val paused = assertIs<PlaybackState.Paused>(h.state())
+        assertEquals(expectedDuration, paused.track.duration)
+
+        // Paused -> Playing must preserve duration.
+        h.interpreter.onEvent(propFlag("pause", false))
+        val resumed = assertIs<PlaybackState.Playing>(h.state())
+        assertEquals(expectedDuration, resumed.track.duration)
+
+        // Playing -> Ended must preserve duration.
+        h.interpreter.onEvent(propFlag("eof-reached", true))
+        val ended = assertIs<PlaybackState.Ended>(h.state())
+        assertEquals(expectedDuration, ended.track.duration)
+    }
+
+    @Test
+    fun staleOrOverflowRejectedDurationCannotUpdateActiveEntryMetadata() {
+        // 1. Stale generation duration reply after replacement must not affect replacement metadata.
+        val h = Harness()
+        val genA = startAndLoad(h, reqId = 1L, track = trackA, entryId = 910L)
+        h.interpreter.registerPendingGetProperty(requestId = 60L, generation = genA, propertyName = "duration")
+        startAndLoad(h, reqId = 2L, track = trackB, entryId = 911L)
+        h.interpreter.onEvent(propFlag("pause", false))
+        h.interpreter.onEvent(getPropertyReply(60L, "duration", MpvNativeBridge.MPV_FORMAT_DOUBLE, doubleValue = 55.0))
+        assertNull(assertIs<PlaybackState.Playing>(h.state()).track.duration)
+        h.interpreter.onEvent(propFlag("eof-reached", true))
+        assertNull(assertIs<PlaybackState.Ended>(h.state()).track.duration)
+
+        // 2. Overflow-rejected deferred UpdateDuration must not update ActiveEntry metadata.
+        val actionProduced = CountDownLatch(1)
+        val releaseAction = CountDownLatch(1)
+        val armed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val monitor = LifecycleMonitor()
+        val store = PlaybackStateStore(monitor, { EngineLifecycleState.Ready })
+        val interpreter = MpvPlaybackEventInterpreter(
+            stateStore = store,
+            beforeExecuteStoreAction = {
+                if (armed.get()) {
+                    actionProduced.countDown()
+                    assertTrue(releaseAction.await(5, TimeUnit.SECONDS))
+                }
+            },
+        )
+        val gen1 = assertIs<EngineResult.Success<Long>>(store.beginLoading(trackA)).value
+        interpreter.registerPendingLoad(1L, gen1, trackA)
+        interpreter.onEvent(commandReply(1L, entryId = 920L))
+        interpreter.onEvent(startFile(920L))
+        interpreter.onEvent(fileLoaded())
+        interpreter.onEvent(propFlag("pause", false))
+        armed.set(true)
+
+        val failure = AtomicReference<Throwable?>()
+        val worker = Thread {
+            try {
+                interpreter.onEvent(propDouble("duration", 99.0))
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+        worker.start()
+
+        assertTrue(actionProduced.await(5, TimeUnit.SECONDS))
+        interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+        releaseAction.countDown()
+        worker.join(5_000L)
+
+        assertFalse(worker.isAlive)
+        assertNull(failure.get())
+        assertEquals(InterpreterHealth.DegradedOverflow, interpreter.diagnostics().health)
+        assertNull(assertIs<PlaybackState.Playing>(store.currentContext().playbackState).track.duration)
+    }
 }
