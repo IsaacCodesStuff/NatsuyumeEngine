@@ -17,6 +17,13 @@
 >
 > Setting `LC_NUMERIC=C` preserves Java's `Locale.getDefault()` (e.g., `en_US`).
 
+## Test Suites
+
+- **`jvmTest`** (executed by `./gradlew check`): runs JVM unit and concurrency tests, excluding `**/*IntegrationTest.class`. Does not require `libnatsuyume_jni.so` or a system `libmpv` installation.
+- **`nativeIntegrationTest`**: runs real native/`libmpv` integration tests (`**/*IntegrationTest.class`), including bootstrap, JNI primitives, behavior experiments, event reader, and event interpreter integration suites. Requires the built `libnatsuyume_jni.so` shared library and a compatible `libmpv` installation. The Gradle task automatically sets `LC_NUMERIC=C` and `java.library.path`; pass `-Dnatsuyume.native.dir=<dir>` to override the default `native/build-linux` directory.
+
+See [README.md](README.md) for current verified test totals.
+
 ## Build & Test Commands
 
 ### Build and run pure Kotlin unit tests (no native library required)
