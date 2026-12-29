@@ -1010,4 +1010,620 @@ class MpvPlaybackEventInterpreterTest {
         )
         assertEquals(PlaybackState.Paused(trackA, PlaybackPosition.ZERO), h.state())
     }
+
+    @Test
+    fun overflowInvalidatesAllPreOverflowCommandsAndFreesPendingCapacity() {
+        val h = Harness(maxPendingEntries = 3, maxUnmatchedEntries = 4)
+        val gen1 = startAndLoad(h, reqId = 1L, track = trackA, entryId = 300L)
+        h.interpreter.onEvent(propFlag("pause", false))
+        assertEquals(PlaybackState.Playing(trackA, PlaybackPosition.ZERO), h.state())
+
+        // Fill all 3 pending command slots: EOF disambiguation, Stop, and general GetProperty.
+        h.interpreter.onEvent(propFlag("pause", true))
+        val eofQuery = h.submittedQueries.single()
+        h.interpreter.registerPendingStop(requestId = 2L, generation = gen1)
+        h.interpreter.registerPendingGetProperty(requestId = 3L, generation = gen1, propertyName = "time-pos")
+        // Also populate unmatchedBuffers before overflow.
+        h.interpreter.onEvent(startFile(entryId = 301L))
+        h.interpreter.onEvent(endFile(entryId = 302L, reason = MpvNativeBridge.MPV_END_FILE_REASON_ERROR, endErrorCode = -13))
+
+        val preDiag = h.interpreter.diagnostics()
+        assertEquals(3, preDiag.pendingCommandCount)
+        assertEquals(1, preDiag.unmatchedStartCount)
+        assertEquals(1, preDiag.unmatchedEndCount)
+        assertEquals(eofQuery.requestId, preDiag.pendingEofQueryRequestId)
+        assertEquals(0L, preDiag.overflowEpoch)
+        val evictionsBefore = preDiag.evictedRecordCount
+
+        // Process overflow: all pre-overflow pending commands & unmatched buffers must be invalidated.
+        h.interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+
+        val postDiag = h.interpreter.diagnostics()
+        assertEquals(InterpreterHealth.DegradedOverflow, postDiag.health)
+        assertEquals(1L, postDiag.overflowCount)
+        assertEquals(1L, postDiag.overflowEpoch)
+        assertEquals(0, postDiag.pendingCommandCount)
+        assertEquals(0, postDiag.pendingByEntryIdCount)
+        assertEquals(0, postDiag.unmatchedStartCount)
+        assertEquals(0, postDiag.unmatchedEndCount)
+        assertNull(postDiag.pendingEofQueryRequestId)
+        assertEquals(1L, postDiag.eofQueryFailureCount)
+        assertEquals(eofQuery.requestId, postDiag.lastEofQueryFailure?.requestId)
+        assertTrue(postDiag.lastEofQueryFailure?.message?.contains("MPV_EVENT_QUEUE_OVERFLOW") == true)
+        assertEquals(evictionsBefore, postDiag.evictedRecordCount)
+        assertEquals(PlaybackState.Playing(trackA, PlaybackPosition.ZERO), h.state())
+
+        // All 3 pending slots are free for post-overflow commands without eviction.
+        val gen2 = h.beginLoad(requestId = 10L, track = trackB)
+        h.interpreter.registerPendingGetProperty(requestId = 11L, generation = gen2, propertyName = "pause")
+        h.interpreter.registerPendingGetProperty(requestId = 12L, generation = gen2, propertyName = "duration")
+        assertEquals(3, h.interpreter.diagnostics().pendingCommandCount)
+        assertEquals(evictionsBefore, h.interpreter.diagnostics().evictedRecordCount)
+    }
+
+    @Test
+    fun overflowClearsPendingLoadAndPendingByEntryIdMappings() {
+        val h = Harness()
+        val gen1 = h.beginLoad(requestId = 1L, track = trackA)
+        h.interpreter.onEvent(commandReply(1L, entryId = 310L))
+        assertEquals(1, h.interpreter.diagnostics().pendingByEntryIdCount)
+
+        // Second unconfirmed load occupying pendingCommands.
+        h.beginLoad(requestId = 2L, track = trackB)
+        assertEquals(1, h.interpreter.diagnostics().pendingCommandCount)
+        assertEquals(1, h.interpreter.diagnostics().pendingByEntryIdCount)
+
+        h.interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+        val diag = h.interpreter.diagnostics()
+        assertEquals(InterpreterHealth.DegradedOverflow, diag.health)
+        assertEquals(0, diag.pendingCommandCount)
+        assertEquals(0, diag.pendingByEntryIdCount)
+        assertEquals(1L, diag.overflowEpoch)
+
+        // Pre-overflow load reply cannot repopulate pendingByEntryId or restore Active.
+        val uncorrelatedBefore = diag.uncorrelatedEventCount
+        h.interpreter.onEvent(commandReply(2L, entryId = 311L))
+        h.interpreter.onEvent(startFile(311L))
+        h.interpreter.onEvent(fileLoaded())
+        assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+        assertEquals(0, h.interpreter.diagnostics().pendingByEntryIdCount)
+        assertTrue(h.interpreter.diagnostics().uncorrelatedEventCount > uncorrelatedBefore)
+        assertEquals(PlaybackState.Loading(trackB), h.state())
+        assertTrue(gen1 > 0L)
+    }
+
+    @Test
+    fun latePreOverflowEndFileStopErrorAndGetPropertyReplyCannotMutateStateWhileDegraded() {
+        val h = Harness()
+        val gen1 = startAndLoad(h, reqId = 1L, track = trackA, entryId = 320L)
+        h.interpreter.onEvent(propFlag("pause", false))
+        assertEquals(PlaybackState.Playing(trackA, PlaybackPosition.ZERO), h.state())
+
+        // Trigger EOF query, register Stop and general GetProperty before overflow.
+        h.interpreter.onEvent(propFlag("pause", true))
+        val eofQuery = h.submittedQueries.single()
+        h.interpreter.registerPendingStop(requestId = 2L, generation = gen1)
+        h.interpreter.registerPendingGetProperty(requestId = 3L, generation = gen1, propertyName = "time-pos")
+
+        h.interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+        assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+
+        val uncorrBefore = h.interpreter.diagnostics().uncorrelatedEventCount
+        // Pre-overflow END_FILE(STOP) must not trust stale stopRequested or transition to Idle.
+        h.interpreter.onEvent(endFile(320L, MpvNativeBridge.MPV_END_FILE_REASON_STOP))
+        assertEquals(PlaybackState.Playing(trackA, PlaybackPosition.ZERO), h.state())
+        // Pre-overflow END_FILE(ERROR) must not transition to Failed.
+        h.interpreter.onEvent(endFile(320L, MpvNativeBridge.MPV_END_FILE_REASON_ERROR, endErrorCode = -13))
+        assertEquals(PlaybackState.Playing(trackA, PlaybackPosition.ZERO), h.state())
+        // Delayed pre-overflow GET_PROPERTY_REPLY (general & EOF) must not mutate state.
+        h.interpreter.onEvent(getPropertyReply(3L, "time-pos", MpvNativeBridge.MPV_FORMAT_DOUBLE, doubleValue = 9.5))
+        h.interpreter.onEvent(getPropertyReply(eofQuery.requestId, "eof-reached", MpvNativeBridge.MPV_FORMAT_FLAG, flagValue = true))
+        assertEquals(PlaybackState.Playing(trackA, PlaybackPosition.ZERO), h.state())
+        assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+        assertTrue(h.interpreter.diagnostics().uncorrelatedEventCount > uncorrBefore)
+
+        // Even after a post-overflow load becomes Active, old entry END_FILE cannot affect it.
+        startAndLoad(h, reqId = 10L, track = trackB, entryId = 321L)
+        assertEquals(InterpreterHealth.Active, h.interpreter.diagnostics().health)
+        h.interpreter.onEvent(endFile(320L, MpvNativeBridge.MPV_END_FILE_REASON_ERROR, endErrorCode = -13))
+        h.interpreter.onEvent(endFile(320L, MpvNativeBridge.MPV_END_FILE_REASON_STOP))
+        assertEquals(PlaybackState.Ready(trackB, PlaybackPosition.ZERO), h.state())
+    }
+
+    @Test
+    fun recoveryRequiresPostOverflowConfirmedStartFileAndRejectsPartialOrStaleBoundaries() {
+        val h = Harness()
+        val gen1 = startAndLoad(h, reqId = 1L, track = trackA, entryId = 330L)
+        h.interpreter.onEvent(propFlag("pause", false))
+        h.interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+        assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+
+        // Unkeyed events and unmatched START_FILE never restore Active.
+        h.interpreter.onEvent(fileLoaded())
+        h.interpreter.onEvent(playbackRestart())
+        h.interpreter.onEvent(propFlag("pause", true))
+        h.interpreter.onEvent(startFile(entryId = 331L))
+        assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+
+        // A stale generation (<= overflowGeneration) cannot restore Active even if registered after overflow.
+        h.interpreter.registerPendingLoad(requestId = 9L, generation = gen1, track = trackA)
+        h.interpreter.onEvent(commandReply(9L, entryId = 332L))
+        h.interpreter.onEvent(startFile(332L))
+        assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+
+        // A post-overflow load: COMMAND_REPLY alone and FILE_LOADED alone must not restore Active.
+        val gen2 = h.beginLoad(requestId = 10L, track = trackB)
+        assertTrue(gen2 > gen1)
+        h.interpreter.onEvent(commandReply(10L, entryId = 333L))
+        assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+        h.interpreter.onEvent(fileLoaded())
+        assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+
+        // Confirmed START_FILE for the post-overflow load restores Active.
+        h.interpreter.onEvent(startFile(333L))
+        assertEquals(InterpreterHealth.Active, h.interpreter.diagnostics().health)
+        assertEquals(333L, h.interpreter.diagnostics().confirmedEntryId)
+        h.interpreter.onEvent(fileLoaded())
+        assertEquals(PlaybackState.Ready(trackB, PlaybackPosition.ZERO), h.state())
+    }
+
+    @Test
+    fun replacementPostOverflowLoadAndConsecutiveOverflowsInvalidateEarlierRecoveryCandidates() {
+        val h = Harness()
+        startAndLoad(h, reqId = 1L, track = trackA, entryId = 340L)
+        h.interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+        assertEquals(1L, h.interpreter.diagnostics().overflowEpoch)
+
+        // Post-overflow candidate B is superseded by C before START_FILE arrives.
+        h.beginLoad(requestId = 2L, track = trackB)
+        h.interpreter.onEvent(commandReply(2L, entryId = 341L))
+        h.beginLoad(requestId = 3L, track = trackC)
+        h.interpreter.onEvent(startFile(341L))
+        assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+
+        // Second consecutive overflow invalidates candidate C as well.
+        h.interpreter.onEvent(commandReply(3L, entryId = 342L))
+        h.interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+        val diag2 = h.interpreter.diagnostics()
+        assertEquals(2L, diag2.overflowCount)
+        assertEquals(2L, diag2.overflowEpoch)
+        assertEquals(0, diag2.pendingCommandCount)
+        assertEquals(0, diag2.pendingByEntryIdCount)
+        h.interpreter.onEvent(startFile(342L))
+        assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+
+        // Only a new load registered in epoch 2 with confirmed START_FILE restores Active.
+        startAndLoad(h, reqId = 4L, track = trackA, entryId = 343L)
+        assertEquals(InterpreterHealth.Active, h.interpreter.diagnostics().health)
+        assertEquals(343L, h.interpreter.diagnostics().confirmedEntryId)
+        assertEquals(PlaybackState.Ready(trackA, PlaybackPosition.ZERO), h.state())
+    }
+
+    @Test
+    fun readerFailureDominatesDegradedOverflowAndRejectsSubsequentOverflow() {
+        val h = Harness()
+        startAndLoad(h, reqId = 1L, track = trackA, entryId = 350L)
+        h.interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+        assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+
+        val exit = MpvEventReaderExit.Error(EngineError.Backend(-1, "mpv_wait_event", "reader failed"))
+        h.interpreter.onReaderTerminated(exit)
+        val failedDiag = h.interpreter.diagnostics()
+        assertEquals(InterpreterHealth.ReaderFailed, failedDiag.health)
+        assertEquals(exit, failedDiag.terminalReaderExit)
+
+        // Later overflow and load cannot change ReaderFailed or advance overflowCount/overflowEpoch.
+        val countBefore = failedDiag.overflowCount
+        val epochBefore = failedDiag.overflowEpoch
+        h.interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+        h.interpreter.registerPendingLoad(requestId = 2L, generation = 99L, track = trackB)
+        assertEquals(InterpreterHealth.ReaderFailed, h.interpreter.diagnostics().health)
+        assertEquals(countBefore, h.interpreter.diagnostics().overflowCount)
+        assertEquals(epochBefore, h.interpreter.diagnostics().overflowEpoch)
+        assertEquals(0, h.interpreter.diagnostics().pendingCommandCount)
+    }
+
+    @Test
+    fun overflowDuringEofQueryReservationWindowAbortsSubmissionAndRecordsDiagnostic() {
+        val enteredIdProvider = CountDownLatch(1)
+        val releaseIdProvider = CountDownLatch(1)
+        val monitor = LifecycleMonitor()
+        val store = PlaybackStateStore(monitor, { EngineLifecycleState.Ready })
+        var submitted = false
+        val interpreter = MpvPlaybackEventInterpreter(
+            stateStore = store,
+            requestIdProvider = {
+                enteredIdProvider.countDown()
+                assertTrue(releaseIdProvider.await(5, TimeUnit.SECONDS))
+                10_000L
+            },
+            propertyQuerySubmitter = { _, _, _ ->
+                submitted = true
+                EngineResult.Success(Unit)
+            },
+        )
+        val gen = assertIs<EngineResult.Success<Long>>(store.beginLoading(trackA)).value
+        interpreter.registerPendingLoad(1L, gen, trackA)
+        interpreter.onEvent(commandReply(1L, entryId = 360L))
+        interpreter.onEvent(startFile(360L))
+        interpreter.onEvent(fileLoaded())
+        interpreter.onEvent(propFlag("pause", false))
+
+        val workerFailure = AtomicReference<Throwable?>()
+        val worker = Thread {
+            try {
+                interpreter.onEvent(propFlag("pause", true))
+            } catch (t: Throwable) {
+                workerFailure.compareAndSet(null, t)
+            }
+        }
+        worker.start()
+
+        assertTrue(enteredIdProvider.await(5, TimeUnit.SECONDS))
+        // Overflow arrives while EOF_QUERY_RESERVING is held without lock.
+        interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+        releaseIdProvider.countDown()
+        worker.join(5_000L)
+
+        assertFalse(worker.isAlive)
+        assertNull(workerFailure.get())
+        assertFalse(submitted, "EOF query must not be submitted after overflow invalidated reservation")
+        val diag = interpreter.diagnostics()
+        assertEquals(InterpreterHealth.DegradedOverflow, diag.health)
+        assertNull(diag.pendingEofQueryRequestId)
+        assertEquals(0, diag.pendingCommandCount)
+        assertEquals(1L, diag.eofQueryFailureCount)
+        assertTrue(diag.lastEofQueryFailure?.message?.contains("MPV_EVENT_QUEUE_OVERFLOW") == true)
+        assertEquals(PlaybackState.Playing(trackA, PlaybackPosition.ZERO), store.currentContext().playbackState)
+    }
+
+    @Test
+    fun concurrentLoadRegistrationAndOverflowMaintainConsistentEpochBoundary() {
+        repeat(50) { iter ->
+            val h = Harness()
+            startAndLoad(h, reqId = 1L, track = trackA, entryId = 400L + iter)
+            val startGate = CountDownLatch(1)
+            val failure = AtomicReference<Throwable?>()
+
+            val loadThread = Thread {
+                try {
+                    assertTrue(startGate.await(5, TimeUnit.SECONDS))
+                    h.beginLoad(requestId = 2L, track = trackB)
+                } catch (t: Throwable) {
+                    failure.compareAndSet(null, t)
+                }
+            }
+            val overflowThread = Thread {
+                try {
+                    assertTrue(startGate.await(5, TimeUnit.SECONDS))
+                    h.interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+                } catch (t: Throwable) {
+                    failure.compareAndSet(null, t)
+                }
+            }
+
+            loadThread.start()
+            overflowThread.start()
+            startGate.countDown()
+            loadThread.join(5_000L)
+            overflowThread.join(5_000L)
+
+            assertFalse(loadThread.isAlive)
+            assertFalse(overflowThread.isAlive)
+            assertNull(failure.get())
+
+            val diag = h.interpreter.diagnostics()
+            assertEquals(InterpreterHealth.DegradedOverflow, diag.health)
+            assertEquals(1L, diag.overflowCount)
+            assertEquals(1L, diag.overflowEpoch)
+
+            // Whichever ordering occurred, feeding reply+START_FILE for reqId=2 must either:
+            // - keep DegradedOverflow if load was invalidated by overflow, OR
+            // - restore Active ONLY if load was registered after overflow AND gen > overflowGeneration.
+            h.interpreter.onEvent(commandReply(2L, entryId = 500L + iter))
+            h.interpreter.onEvent(startFile(500L + iter))
+            val after = h.interpreter.diagnostics()
+            if (after.pendingByEntryIdCount == 0 && after.confirmedEntryId == 500L + iter) {
+                assertEquals(InterpreterHealth.Active, after.health)
+            } else {
+                assertEquals(InterpreterHealth.DegradedOverflow, after.health)
+            }
+
+            // A load strictly registered after overflow processing always recovers cleanly.
+            val recoveryReq = 10L
+            startAndLoad(h, reqId = recoveryReq, track = trackC, entryId = 600L + iter)
+            assertEquals(InterpreterHealth.Active, h.interpreter.diagnostics().health)
+            assertEquals(PlaybackState.Ready(trackC, PlaybackPosition.ZERO), h.state())
+        }
+    }
+
+    @Test
+    fun concurrentCommandReplyStopAndGetPropertyRegistrationsWithOverflowNeverCorruptState() {
+        repeat(50) { iter ->
+            val h = Harness()
+            val gen1 = startAndLoad(h, reqId = 1L, track = trackA, entryId = 700L + iter)
+            val startGate = CountDownLatch(1)
+            val failure = AtomicReference<Throwable?>()
+            val loadReq = 2L
+            val stopReq = 3L
+            val propReq = 4L
+
+            h.interpreter.registerPendingLoad(loadReq, h.generation() + 1L, trackB)
+            // Keep store generation at gen1 while testing command reply / stop / getProperty races.
+            val replyThread = Thread {
+                try {
+                    assertTrue(startGate.await(5, TimeUnit.SECONDS))
+                    h.interpreter.onEvent(commandReply(loadReq, entryId = 750L + iter))
+                } catch (t: Throwable) {
+                    failure.compareAndSet(null, t)
+                }
+            }
+            val regThread = Thread {
+                try {
+                    assertTrue(startGate.await(5, TimeUnit.SECONDS))
+                    h.interpreter.registerPendingStop(stopReq, gen1)
+                    h.interpreter.registerPendingGetProperty(propReq, gen1, "time-pos")
+                } catch (t: Throwable) {
+                    failure.compareAndSet(null, t)
+                }
+            }
+            val overflowThread = Thread {
+                try {
+                    assertTrue(startGate.await(5, TimeUnit.SECONDS))
+                    h.interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+                } catch (t: Throwable) {
+                    failure.compareAndSet(null, t)
+                }
+            }
+
+            replyThread.start()
+            regThread.start()
+            overflowThread.start()
+            startGate.countDown()
+            replyThread.join(5_000L)
+            regThread.join(5_000L)
+            overflowThread.join(5_000L)
+
+            assertFalse(replyThread.isAlive)
+            assertFalse(regThread.isAlive)
+            assertFalse(overflowThread.isAlive)
+            assertNull(failure.get())
+
+            assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+            assertEquals(1L, h.interpreter.diagnostics().overflowEpoch)
+            // Even if stop/getProperty arrived after overflow, pre-overflow END_FILE(STOP) and
+            // GET_PROPERTY_REPLY must never mutate PlaybackStateStore.
+            h.interpreter.onEvent(endFile(700L + iter, MpvNativeBridge.MPV_END_FILE_REASON_STOP))
+            h.interpreter.onEvent(getPropertyReply(propReq, "time-pos", MpvNativeBridge.MPV_FORMAT_DOUBLE, doubleValue = 42.0))
+            assertEquals(PlaybackState.Ready(trackA, PlaybackPosition.ZERO), h.state())
+            assertEquals(InterpreterHealth.DegradedOverflow, h.interpreter.diagnostics().health)
+        }
+    }
+
+    @Test
+    fun storeActionProducedBeforeOverflowIsPreventedFromMutatingPlaybackStateStore() {
+        fun verifyBlockedAction(
+            setup: (MpvPlaybackEventInterpreter, PlaybackStateStore, Long) -> Unit,
+            triggerEvent: MpvEventSnapshot,
+            assertUnchanged: (PlaybackState) -> Unit,
+        ) {
+            val actionProduced = CountDownLatch(1)
+            val releaseAction = CountDownLatch(1)
+            val armed = java.util.concurrent.atomic.AtomicBoolean(false)
+            val monitor = LifecycleMonitor()
+            val store = PlaybackStateStore(monitor, { EngineLifecycleState.Ready })
+            val interpreter = MpvPlaybackEventInterpreter(
+                stateStore = store,
+                beforeExecuteStoreAction = {
+                    if (armed.get()) {
+                        actionProduced.countDown()
+                        assertTrue(releaseAction.await(5, TimeUnit.SECONDS))
+                    }
+                },
+            )
+            val gen = assertIs<EngineResult.Success<Long>>(store.beginLoading(trackA)).value
+            interpreter.registerPendingLoad(1L, gen, trackA)
+            interpreter.onEvent(commandReply(1L, entryId = 800L))
+            interpreter.onEvent(startFile(800L))
+            interpreter.onEvent(fileLoaded())
+            setup(interpreter, store, gen)
+
+            val stateBefore = store.currentContext().playbackState
+            val uncorrBefore = interpreter.diagnostics().uncorrelatedEventCount
+            armed.set(true)
+
+            val workerFailure = AtomicReference<Throwable?>()
+            val worker = Thread {
+                try {
+                    interpreter.onEvent(triggerEvent)
+                } catch (t: Throwable) {
+                    workerFailure.compareAndSet(null, t)
+                }
+            }
+            worker.start()
+
+            // Wait until the event has already produced its StoreAction and released lock.
+            assertTrue(actionProduced.await(5, TimeUnit.SECONDS))
+
+            // Overflow must complete without blocking on the un-leased StoreAction.
+            interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+            assertEquals(InterpreterHealth.DegradedOverflow, interpreter.diagnostics().health)
+            assertEquals(1L, interpreter.diagnostics().overflowEpoch)
+
+            // Now let the pre-overflow StoreAction attempt to execute.
+            releaseAction.countDown()
+            worker.join(5_000L)
+
+            assertFalse(worker.isAlive)
+            assertNull(workerFailure.get())
+            assertEquals(stateBefore, store.currentContext().playbackState)
+            assertUnchanged(store.currentContext().playbackState)
+            assertEquals(InterpreterHealth.DegradedOverflow, interpreter.diagnostics().health)
+            assertTrue(interpreter.diagnostics().uncorrelatedEventCount > uncorrBefore)
+        }
+
+        // 1. Transition (Ready -> Playing)
+        verifyBlockedAction(
+            setup = { _, _, _ -> },
+            triggerEvent = propFlag("pause", false),
+            assertUnchanged = { assertEquals(PlaybackState.Ready(trackA, PlaybackPosition.ZERO), it) },
+        )
+
+        // 2. UpdatePosition
+        verifyBlockedAction(
+            setup = { _, _, _ -> },
+            triggerEvent = propDouble("time-pos", 12.5),
+            assertUnchanged = { assertEquals(PlaybackState.Ready(trackA, PlaybackPosition.ZERO), it) },
+        )
+
+        // 3. UpdateDuration
+        verifyBlockedAction(
+            setup = { _, _, _ -> },
+            triggerEvent = propDouble("duration", 120.0),
+            assertUnchanged = { assertNull(assertIs<PlaybackState.Ready>(it).track.duration) },
+        )
+    }
+
+    @Test
+    fun readerFailureBeforeDeferredStoreActionPreventsStateStoreMutation() {
+        val actionProduced = CountDownLatch(1)
+        val releaseAction = CountDownLatch(1)
+        val armed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val monitor = LifecycleMonitor()
+        val store = PlaybackStateStore(monitor, { EngineLifecycleState.Ready })
+        val interpreter = MpvPlaybackEventInterpreter(
+            stateStore = store,
+            beforeExecuteStoreAction = {
+                if (armed.get()) {
+                    actionProduced.countDown()
+                    assertTrue(releaseAction.await(5, TimeUnit.SECONDS))
+                }
+            },
+        )
+        val gen = assertIs<EngineResult.Success<Long>>(store.beginLoading(trackA)).value
+        interpreter.registerPendingLoad(1L, gen, trackA)
+        interpreter.onEvent(commandReply(1L, entryId = 810L))
+        interpreter.onEvent(startFile(810L))
+        interpreter.onEvent(fileLoaded())
+        armed.set(true)
+
+        val workerFailure = AtomicReference<Throwable?>()
+        val worker = Thread {
+            try {
+                interpreter.onEvent(propFlag("pause", false))
+            } catch (t: Throwable) {
+                workerFailure.compareAndSet(null, t)
+            }
+        }
+        worker.start()
+
+        assertTrue(actionProduced.await(5, TimeUnit.SECONDS))
+        interpreter.onReaderTerminated(
+            MpvEventReaderExit.Error(EngineError.Backend(-1, "mpv_wait_event", "reader died")),
+        )
+        releaseAction.countDown()
+        worker.join(5_000L)
+
+        assertFalse(worker.isAlive)
+        assertNull(workerFailure.get())
+        assertEquals(InterpreterHealth.ReaderFailed, interpreter.diagnostics().health)
+        assertEquals(PlaybackState.Ready(trackA, PlaybackPosition.ZERO), store.currentContext().playbackState)
+    }
+
+    @Test
+    fun concurrentStoreActionsAndOverflowDoNotBlockUnrelatedOpsOrDeadlock() {
+        val actionProduced = CountDownLatch(1)
+        val releaseAction = CountDownLatch(1)
+        val armed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val monitor = LifecycleMonitor()
+        val store = PlaybackStateStore(monitor, { EngineLifecycleState.Ready })
+        val interpreter = MpvPlaybackEventInterpreter(
+            stateStore = store,
+            beforeExecuteStoreAction = {
+                if (armed.compareAndSet(true, false)) {
+                    actionProduced.countDown()
+                    assertTrue(releaseAction.await(5, TimeUnit.SECONDS))
+                }
+            },
+        )
+        val gen1 = assertIs<EngineResult.Success<Long>>(store.beginLoading(trackA)).value
+        interpreter.registerPendingLoad(1L, gen1, trackA)
+        interpreter.onEvent(commandReply(1L, entryId = 820L))
+        interpreter.onEvent(startFile(820L))
+        interpreter.onEvent(fileLoaded())
+        armed.set(true)
+
+        val failure = AtomicReference<Throwable?>()
+        val pausedActionThread = Thread {
+            try {
+                interpreter.onEvent(propFlag("pause", false))
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+        pausedActionThread.start()
+        assertTrue(actionProduced.await(5, TimeUnit.SECONDS))
+
+        // Unrelated operations and overflow must proceed without blocking on the paused action.
+        assertEquals(InterpreterHealth.Active, interpreter.diagnostics().health)
+        interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+        assertEquals(InterpreterHealth.DegradedOverflow, interpreter.diagnostics().health)
+        val gen2 = assertIs<EngineResult.Success<Long>>(store.beginLoading(trackB)).value
+        interpreter.registerPendingLoad(2L, gen2, trackB)
+        assertEquals(1, interpreter.diagnostics().pendingCommandCount)
+
+        releaseAction.countDown()
+        pausedActionThread.join(5_000L)
+        assertFalse(pausedActionThread.isAlive)
+        assertNull(failure.get())
+        assertEquals(PlaybackState.Loading(trackB), store.currentContext().playbackState)
+
+        // Multi-threaded stress across events, overflows, and diagnostics (zero sleeps).
+        val startGate = CountDownLatch(1)
+        val eventWorker = Thread {
+            try {
+                assertTrue(startGate.await(5, TimeUnit.SECONDS))
+                repeat(100) { i ->
+                    interpreter.onEvent(propDouble("time-pos", i.toDouble()))
+                    interpreter.onEvent(propDouble("duration", 100.0 + i))
+                }
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+        val overflowWorker = Thread {
+            try {
+                assertTrue(startGate.await(5, TimeUnit.SECONDS))
+                repeat(20) {
+                    interpreter.onEvent(event(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW))
+                }
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+        val observerWorker = Thread {
+            try {
+                assertTrue(startGate.await(5, TimeUnit.SECONDS))
+                repeat(100) {
+                    interpreter.diagnostics()
+                }
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+        eventWorker.start()
+        overflowWorker.start()
+        observerWorker.start()
+        startGate.countDown()
+        eventWorker.join(5_000L)
+        overflowWorker.join(5_000L)
+        observerWorker.join(5_000L)
+
+        assertFalse(eventWorker.isAlive)
+        assertFalse(overflowWorker.isAlive)
+        assertFalse(observerWorker.isAlive)
+        assertNull(failure.get())
+        assertEquals(InterpreterHealth.DegradedOverflow, interpreter.diagnostics().health)
+        assertEquals(21L, interpreter.diagnostics().overflowEpoch)
+    }
 }

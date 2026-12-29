@@ -51,6 +51,7 @@ internal data class InterpreterDiagnostics(
     val eofQueryFailureCount: Long,
     val lastEofQueryFailure: EofQueryFailure?,
     val overflowCount: Long,
+    val overflowEpoch: Long,
     val evictedRecordCount: Long,
     val uncorrelatedEventCount: Long,
     val terminalReaderExit: MpvEventReaderExit?,
@@ -76,6 +77,11 @@ internal data class InterpreterDiagnostics(
  * - Quarantines entry-ID-less events (`FILE_LOADED`, `PLAYBACK_RESTART`, `PROPERTY_CHANGE`)
  *   while an active entry has no confirmed `playlist_entry_id` or while degraded by
  *   `MPV_EVENT_QUEUE_OVERFLOW`.
+ * - Tracks a monotonic `overflowEpoch` advanced whenever `MPV_EVENT_QUEUE_OVERFLOW` is
+ *   processed. Pre-overflow pending commands, entry-ID mappings, unmatched buffers, and
+ *   stale active-entry flags are invalidated; recovery to [InterpreterHealth.Active]
+ *   requires a confirmed `START_FILE` for a load registered after the overflow boundary
+ *   with a strictly newer generation.
  * - Preserves M1 transition rules (`Ready -> Paused`, `Ready -> Ended`, `Paused -> Ended`
  *   are never attempted).
  * - Keeps reader termination failures strictly distinct from playback track failures and
@@ -88,6 +94,7 @@ internal class MpvPlaybackEventInterpreter(
     private val maxUnmatchedEntries: Int = DEFAULT_MAX_UNMATCHED_ENTRIES,
     private val requestIdProvider: (() -> Long)? = null,
     private val propertyQuerySubmitter: ((requestId: Long, propertyName: String, format: Int) -> EngineResult<Unit>)? = null,
+    private val beforeExecuteStoreAction: (() -> Unit)? = null,
 ) {
     init {
         require(maxPendingEntries > 0) { "maxPendingEntries must be positive: $maxPendingEntries" }
@@ -97,10 +104,12 @@ internal class MpvPlaybackEventInterpreter(
     private sealed interface PendingCommand {
         val requestId: Long
         val generation: Long
+        val overflowEpoch: Long
 
         data class Load(
             override val requestId: Long,
             override val generation: Long,
+            override val overflowEpoch: Long,
             val track: TrackRef,
             val autoPlay: Boolean,
             val entryId: Long? = null,
@@ -109,11 +118,13 @@ internal class MpvPlaybackEventInterpreter(
         data class Stop(
             override val requestId: Long,
             override val generation: Long,
+            override val overflowEpoch: Long,
         ) : PendingCommand
 
         data class GetProperty(
             override val requestId: Long,
             override val generation: Long,
+            override val overflowEpoch: Long,
             val propertyName: String,
             val entryId: Long? = null,
             val purpose: GetPropertyPurpose = GetPropertyPurpose.General,
@@ -137,6 +148,7 @@ internal class MpvPlaybackEventInterpreter(
 
     private data class ActiveEntry(
         val generation: Long,
+        val overflowEpoch: Long,
         val track: TrackRef,
         val autoPlay: Boolean,
         var phase: EntryPhase,
@@ -160,6 +172,7 @@ internal class MpvPlaybackEventInterpreter(
 
         data class Transition(
             val generation: Long,
+            val overflowEpoch: Long,
             val nextState: PlaybackState,
             val onAppliedPhase: EntryPhase?,
             val clearActiveOnApplied: Boolean = false,
@@ -167,11 +180,13 @@ internal class MpvPlaybackEventInterpreter(
 
         data class UpdatePosition(
             val generation: Long,
+            val overflowEpoch: Long,
             val position: PlaybackPosition,
         ) : StoreAction
 
         data class UpdateDuration(
             val generation: Long,
+            val overflowEpoch: Long,
             val duration: MediaDuration,
         ) : StoreAction
     }
@@ -181,7 +196,10 @@ internal class MpvPlaybackEventInterpreter(
     // Guarded by lock
     private var health: InterpreterHealth = InterpreterHealth.Active
     private var latestLoadGeneration: Long = 0L
+    private var overflowEpoch: Long = 0L
     private var overflowGeneration: Long = -1L
+    private var inFlightStoreActions: Int = 0
+    private var overflowWaiters: Int = 0
     private var lastConfirmedEntryId: Long? = null
     // Captured strictly before any load has ever been registered or promoted (initial observeProperty value).
     // Cleared as soon as the first confirmed entry is promoted (or any second load is registered).
@@ -210,6 +228,7 @@ internal class MpvPlaybackEventInterpreter(
             eofQueryFailureCount = eofQueryFailureCount,
             lastEofQueryFailure = lastEofQueryFailure,
             overflowCount = overflowCount,
+            overflowEpoch = overflowEpoch,
             evictedRecordCount = evictedRecordCount,
             uncorrelatedEventCount = uncorrelatedEventCount,
             terminalReaderExit = terminalReaderExit,
@@ -242,6 +261,7 @@ internal class MpvPlaybackEventInterpreter(
             val load = PendingCommand.Load(
                 requestId = requestId,
                 generation = generation,
+                overflowEpoch = overflowEpoch,
                 track = track,
                 autoPlay = autoPlay,
             )
@@ -254,6 +274,7 @@ internal class MpvPlaybackEventInterpreter(
                 // Quarantine entry-ID-less events until START_FILE confirms the new entry ID.
                 activeEntry = ActiveEntry(
                     generation = generation,
+                    overflowEpoch = overflowEpoch,
                     track = track,
                     autoPlay = autoPlay,
                     phase = EntryPhase.AwaitingStartFile,
@@ -280,12 +301,19 @@ internal class MpvPlaybackEventInterpreter(
             putBounded(
                 pendingCommands,
                 requestId,
-                PendingCommand.Stop(requestId = requestId, generation = generation),
+                PendingCommand.Stop(
+                    requestId = requestId,
+                    generation = generation,
+                    overflowEpoch = overflowEpoch,
+                ),
                 maxPendingEntries,
                 ::onPendingCommandEvictedLocked,
             )
             val current = activeEntry
-            if (current != null && current.generation == generation) {
+            if (current != null &&
+                current.generation == generation &&
+                current.overflowEpoch == overflowEpoch
+            ) {
                 current.stopRequested = true
             }
         }
@@ -312,6 +340,7 @@ internal class MpvPlaybackEventInterpreter(
                 PendingCommand.GetProperty(
                     requestId = requestId,
                     generation = generation,
+                    overflowEpoch = overflowEpoch,
                     propertyName = propertyName,
                 ),
                 maxPendingEntries,
@@ -331,18 +360,25 @@ internal class MpvPlaybackEventInterpreter(
             when (removed) {
                 is PendingCommand.Load -> {
                     val entryId = removed.entryId
-                    if (entryId != null) {
+                    if (entryId != null && removed.overflowEpoch == overflowEpoch) {
                         pendingByEntryId.remove(entryId)
                     }
                     val current = activeEntry
-                    if (current != null && current.generation == removed.generation && current.entryId == null) {
+                    if (current != null &&
+                        current.generation == removed.generation &&
+                        current.overflowEpoch == removed.overflowEpoch &&
+                        current.entryId == null
+                    ) {
                         activeEntry = null
                     }
                 }
 
                 is PendingCommand.Stop -> {
                     val current = activeEntry
-                    if (current != null && current.generation == removed.generation) {
+                    if (current != null &&
+                        current.generation == removed.generation &&
+                        current.overflowEpoch == removed.overflowEpoch
+                    ) {
                         current.stopRequested = false
                     }
                 }
@@ -388,6 +424,9 @@ internal class MpvPlaybackEventInterpreter(
             }
         }
 
+        if (action !== StoreAction.None) {
+            beforeExecuteStoreAction?.invoke()
+        }
         executeStoreAction(action)
     }
 
@@ -422,6 +461,7 @@ internal class MpvPlaybackEventInterpreter(
                     }
                 }
             }
+            lock.signalAll()
         }
     }
 
@@ -429,11 +469,25 @@ internal class MpvPlaybackEventInterpreter(
         snapshot: MpvEventSnapshot,
         ctx: PlaybackStateStore.PlaybackContext,
     ): StoreAction {
-        val pending = pendingCommands.remove(snapshot.replyUserdata) ?: return StoreAction.None
+        val pending = pendingCommands.remove(snapshot.replyUserdata)
+        if (pending == null) {
+            uncorrelatedEventCount++
+            return StoreAction.None
+        }
+        if (pending.overflowEpoch != overflowEpoch) {
+            uncorrelatedEventCount++
+            return StoreAction.None
+        }
         return when (pending) {
             is PendingCommand.Load -> {
                 if (pending.generation < latestLoadGeneration || pending.generation != ctx.activeGeneration) {
                     // Superseded by a newer generation; never let an old reply mutate newer state.
+                    uncorrelatedEventCount++
+                    return StoreAction.None
+                }
+                if (health === InterpreterHealth.DegradedOverflow && pending.generation <= overflowGeneration) {
+                    // Pre-overflow generation cannot repopulate entry mappings or mutate state.
+                    uncorrelatedEventCount++
                     return StoreAction.None
                 }
                 if (snapshot.errorCode < 0) {
@@ -444,6 +498,7 @@ internal class MpvPlaybackEventInterpreter(
                     )
                     return StoreAction.Transition(
                         generation = pending.generation,
+                        overflowEpoch = pending.overflowEpoch,
                         nextState = PlaybackState.Failed(pending.track, error),
                         onAppliedPhase = EntryPhase.Failed,
                     )
@@ -464,6 +519,7 @@ internal class MpvPlaybackEventInterpreter(
                     if (matchedEnd != null) {
                         return interpretEndFileLocked(
                             targetGeneration = bound.generation,
+                            targetEpoch = bound.overflowEpoch,
                             targetTrack = bound.track,
                             entryId = entryId,
                             reason = matchedEnd.reason,
@@ -480,9 +536,16 @@ internal class MpvPlaybackEventInterpreter(
             }
 
             is PendingCommand.Stop -> {
+                if (health === InterpreterHealth.DegradedOverflow && pending.generation <= overflowGeneration) {
+                    uncorrelatedEventCount++
+                    return StoreAction.None
+                }
                 if (snapshot.errorCode < 0) {
                     val current = activeEntry
-                    if (current != null && current.generation == pending.generation) {
+                    if (current != null &&
+                        current.generation == pending.generation &&
+                        current.overflowEpoch == pending.overflowEpoch
+                    ) {
                         current.stopRequested = false
                     }
                 }
@@ -505,14 +568,24 @@ internal class MpvPlaybackEventInterpreter(
         val current = activeEntry
 
         // Duplicate START_FILE for the already-confirmed active entry is a no-op.
-        if (current != null && current.entryId == entryId && current.generation == ctx.activeGeneration) {
+        if (current != null &&
+            current.overflowEpoch == overflowEpoch &&
+            current.entryId == entryId &&
+            current.generation == ctx.activeGeneration
+        ) {
             return StoreAction.None
         }
 
         val mapped = pendingByEntryId.remove(entryId)
         if (mapped != null) {
-            if (mapped.generation < latestLoadGeneration || mapped.generation != ctx.activeGeneration) {
-                // Skipped or superseded intermediate entry.
+            if (mapped.overflowEpoch != overflowEpoch ||
+                mapped.generation < latestLoadGeneration ||
+                mapped.generation != ctx.activeGeneration
+            ) {
+                // Skipped, pre-overflow, or superseded intermediate entry.
+                if (mapped.overflowEpoch != overflowEpoch) {
+                    uncorrelatedEventCount++
+                }
                 return StoreAction.None
             }
             promoteConfirmedEntryLocked(mapped, entryId, ctx)
@@ -540,8 +613,14 @@ internal class MpvPlaybackEventInterpreter(
         val entryId = snapshot.entryId
         val current = activeEntry
         if (current != null && current.entryId == entryId) {
+            if (health !== InterpreterHealth.Active || current.overflowEpoch != overflowEpoch) {
+                // Do not accept END_FILE for a pre-overflow or unconfirmed entry while degraded.
+                uncorrelatedEventCount++
+                return StoreAction.None
+            }
             return interpretEndFileLocked(
                 targetGeneration = current.generation,
+                targetEpoch = current.overflowEpoch,
                 targetTrack = current.track,
                 entryId = entryId,
                 reason = snapshot.endReason,
@@ -552,11 +631,20 @@ internal class MpvPlaybackEventInterpreter(
 
         val mapped = pendingByEntryId.remove(entryId)
         if (mapped != null) {
-            if (mapped.generation != ctx.activeGeneration) {
+            if (mapped.overflowEpoch != overflowEpoch ||
+                mapped.generation != ctx.activeGeneration ||
+                (health === InterpreterHealth.DegradedOverflow && mapped.generation <= overflowGeneration)
+            ) {
+                if (mapped.overflowEpoch != overflowEpoch ||
+                    (health === InterpreterHealth.DegradedOverflow && mapped.generation <= overflowGeneration)
+                ) {
+                    uncorrelatedEventCount++
+                }
                 return StoreAction.None
             }
             return interpretEndFileLocked(
                 targetGeneration = mapped.generation,
+                targetEpoch = mapped.overflowEpoch,
                 targetTrack = mapped.track,
                 entryId = entryId,
                 reason = snapshot.endReason,
@@ -584,12 +672,21 @@ internal class MpvPlaybackEventInterpreter(
 
     private fun interpretEndFileLocked(
         targetGeneration: Long,
+        targetEpoch: Long,
         targetTrack: TrackRef,
         entryId: Long,
         reason: Int,
         endErrorCode: Int,
         ctx: PlaybackStateStore.PlaybackContext,
     ): StoreAction {
+        if (targetEpoch != overflowEpoch) {
+            uncorrelatedEventCount++
+            return StoreAction.None
+        }
+        if (health === InterpreterHealth.DegradedOverflow && targetGeneration <= overflowGeneration) {
+            uncorrelatedEventCount++
+            return StoreAction.None
+        }
         if (targetGeneration != ctx.activeGeneration) {
             return StoreAction.None
         }
@@ -598,6 +695,7 @@ internal class MpvPlaybackEventInterpreter(
 
         val current = activeEntry
         val isMatchingActive = current != null &&
+            current.overflowEpoch == overflowEpoch &&
             current.generation == targetGeneration &&
             current.entryId != null &&
             current.entryId == entryId
@@ -610,6 +708,7 @@ internal class MpvPlaybackEventInterpreter(
                 )
                 StoreAction.Transition(
                     generation = targetGeneration,
+                    overflowEpoch = targetEpoch,
                     nextState = PlaybackState.Failed(targetTrack, error),
                     onAppliedPhase = EntryPhase.Failed,
                 )
@@ -625,6 +724,7 @@ internal class MpvPlaybackEventInterpreter(
                 if (ctx.playbackState is PlaybackState.Playing) {
                     StoreAction.Transition(
                         generation = targetGeneration,
+                        overflowEpoch = targetEpoch,
                         nextState = PlaybackState.Ended(targetTrack),
                         onAppliedPhase = EntryPhase.Ended,
                     )
@@ -638,6 +738,7 @@ internal class MpvPlaybackEventInterpreter(
                 if (isMatchingActive && current!!.stopRequested) {
                     StoreAction.Transition(
                         generation = targetGeneration,
+                        overflowEpoch = targetEpoch,
                         nextState = PlaybackState.Idle,
                         onAppliedPhase = EntryPhase.Stopped,
                         clearActiveOnApplied = true,
@@ -651,6 +752,7 @@ internal class MpvPlaybackEventInterpreter(
                 if (isMatchingActive) {
                     StoreAction.Transition(
                         generation = targetGeneration,
+                        overflowEpoch = targetEpoch,
                         nextState = PlaybackState.Idle,
                         onAppliedPhase = EntryPhase.Stopped,
                         clearActiveOnApplied = true,
@@ -680,6 +782,7 @@ internal class MpvPlaybackEventInterpreter(
         val initialPos = current.lastPosition ?: PlaybackPosition.ZERO
         return StoreAction.Transition(
             generation = current.generation,
+            overflowEpoch = current.overflowEpoch,
             nextState = PlaybackState.Ready(current.track, initialPos),
             onAppliedPhase = EntryPhase.Ready,
         )
@@ -697,6 +800,7 @@ internal class MpvPlaybackEventInterpreter(
         ) {
             return StoreAction.Transition(
                 generation = current.generation,
+                overflowEpoch = current.overflowEpoch,
                 nextState = PlaybackState.Playing(current.track, current.lastPosition ?: ctx.playbackState.position),
                 onAppliedPhase = EntryPhase.Playing,
             )
@@ -760,6 +864,11 @@ internal class MpvPlaybackEventInterpreter(
             return StoreAction.None
         }
         if (pending !is PendingCommand.GetProperty) {
+            uncorrelatedEventCount++
+            return StoreAction.None
+        }
+        if (pending.overflowEpoch != overflowEpoch) {
+            uncorrelatedEventCount++
             return StoreAction.None
         }
         if (pending.purpose === GetPropertyPurpose.EofDisambiguation) {
@@ -817,6 +926,7 @@ internal class MpvPlaybackEventInterpreter(
             return if (ctx.playbackState is PlaybackState.Playing) {
                 StoreAction.Transition(
                     generation = current.generation,
+                    overflowEpoch = current.overflowEpoch,
                     nextState = PlaybackState.Ended(current.track),
                     onAppliedPhase = EntryPhase.Ended,
                 )
@@ -835,6 +945,7 @@ internal class MpvPlaybackEventInterpreter(
             ) {
                 StoreAction.Transition(
                     generation = current.generation,
+                    overflowEpoch = current.overflowEpoch,
                     nextState = PlaybackState.Paused(current.track, playback.position),
                     onAppliedPhase = EntryPhase.Paused,
                 )
@@ -890,6 +1001,7 @@ internal class MpvPlaybackEventInterpreter(
                     if (!paused && !current.eofObserved) {
                         StoreAction.Transition(
                             generation = current.generation,
+                            overflowEpoch = current.overflowEpoch,
                             nextState = PlaybackState.Playing(current.track, playback.position),
                             onAppliedPhase = EntryPhase.Playing,
                         )
@@ -903,6 +1015,7 @@ internal class MpvPlaybackEventInterpreter(
                     if (!paused && !current.eofObserved && current.phase === EntryPhase.Ready) {
                         StoreAction.Transition(
                             generation = current.generation,
+                            overflowEpoch = current.overflowEpoch,
                             nextState = PlaybackState.Playing(current.track, playback.position),
                             onAppliedPhase = EntryPhase.Playing,
                         )
@@ -933,6 +1046,7 @@ internal class MpvPlaybackEventInterpreter(
                 if (ctx.playbackState is PlaybackState.Playing) {
                     StoreAction.Transition(
                         generation = current.generation,
+                        overflowEpoch = current.overflowEpoch,
                         nextState = PlaybackState.Ended(current.track),
                         onAppliedPhase = EntryPhase.Ended,
                     )
@@ -973,7 +1087,7 @@ internal class MpvPlaybackEventInterpreter(
                 is PlaybackState.Paused,
                 -> {
                     current.lastPosition = position
-                    StoreAction.UpdatePosition(current.generation, position)
+                    StoreAction.UpdatePosition(current.generation, current.overflowEpoch, position)
                 }
 
                 PlaybackState.Idle,
@@ -1008,7 +1122,7 @@ internal class MpvPlaybackEventInterpreter(
                 is PlaybackState.Ready,
                 is PlaybackState.Playing,
                 is PlaybackState.Paused,
-                -> StoreAction.UpdateDuration(current.generation, duration)
+                -> StoreAction.UpdateDuration(current.generation, current.overflowEpoch, duration)
 
                 PlaybackState.Idle,
                 is PlaybackState.Ended,
@@ -1024,11 +1138,63 @@ internal class MpvPlaybackEventInterpreter(
     private fun handleQueueOverflowLocked(
         ctx: PlaybackStateStore.PlaybackContext,
     ): StoreAction {
+        // Wait for any already-leased store mutation to finish outside lock before
+        // committing the new overflow boundary (never holds lock across stateStore calls).
+        if (inFlightStoreActions > 0) {
+            overflowWaiters++
+            try {
+                lock.awaitUntil {
+                    inFlightStoreActions == 0 ||
+                        health === InterpreterHealth.ReaderFailed ||
+                        health === InterpreterHealth.Stopped
+                }
+            } finally {
+                overflowWaiters--
+            }
+            if (health === InterpreterHealth.ReaderFailed || health === InterpreterHealth.Stopped) {
+                return StoreAction.None
+            }
+        }
         overflowCount++
+        check(overflowEpoch < Long.MAX_VALUE) { "Overflow epoch overflow" }
+        overflowEpoch++
         health = InterpreterHealth.DegradedOverflow
         overflowGeneration = maxOf(ctx.activeGeneration, latestLoadGeneration)
-        // Drop potentially incomplete entry-ID mappings; keep requestId-keyed commands for replies.
-        activeEntry?.pendingEofQueryRequestId = null
+
+        var recordedEofInvalidation = false
+        val iterator = pendingCommands.entries.iterator()
+        while (iterator.hasNext()) {
+            val cmd = iterator.next().value
+            if (cmd.overflowEpoch < overflowEpoch) {
+                if (cmd is PendingCommand.GetProperty && cmd.purpose === GetPropertyPurpose.EofDisambiguation) {
+                    recordedEofInvalidation = true
+                    recordEofQueryFailureLocked(
+                        requestId = cmd.requestId,
+                        generation = cmd.generation,
+                        entryId = cmd.entryId,
+                        message = "eof-reached query invalidated by MPV_EVENT_QUEUE_OVERFLOW",
+                    )
+                }
+                iterator.remove()
+            }
+        }
+
+        val current = activeEntry
+        if (current != null) {
+            val hadPendingEof = current.pendingEofQueryRequestId != null
+            current.pendingEofQueryRequestId = null
+            current.stopRequested = false
+            if (hadPendingEof && !recordedEofInvalidation) {
+                recordEofQueryFailureLocked(
+                    requestId = null,
+                    generation = current.generation,
+                    entryId = current.entryId,
+                    message = "eof-reached query reservation invalidated by MPV_EVENT_QUEUE_OVERFLOW",
+                )
+            }
+        }
+
+        initialPauseBeforeAnyLoad = null
         pendingByEntryId.clear()
         unmatchedStarts.clear()
         unmatchedEnds.clear()
@@ -1043,8 +1209,17 @@ internal class MpvPlaybackEventInterpreter(
         if (load.generation != ctx.activeGeneration) {
             return
         }
-        // A confirmed START_FILE for a strictly newer generation establishes a clean entry boundary.
-        if (health === InterpreterHealth.DegradedOverflow && load.generation > overflowGeneration) {
+        if (load.overflowEpoch != overflowEpoch) {
+            uncorrelatedEventCount++
+            return
+        }
+        // A confirmed START_FILE for a post-overflow load with strictly newer generation
+        // establishes a clean attribution boundary without reconstructing dropped history.
+        if (health === InterpreterHealth.DegradedOverflow) {
+            if (load.generation <= overflowGeneration) {
+                uncorrelatedEventCount++
+                return
+            }
             health = InterpreterHealth.Active
         }
         val isReplacement = lastConfirmedEntryId != null
@@ -1053,6 +1228,7 @@ internal class MpvPlaybackEventInterpreter(
         lastConfirmedEntryId = entryId
         activeEntry = ActiveEntry(
             generation = load.generation,
+            overflowEpoch = load.overflowEpoch,
             track = load.track,
             autoPlay = load.autoPlay,
             phase = EntryPhase.Starting,
@@ -1069,10 +1245,62 @@ internal class MpvPlaybackEventInterpreter(
             return null
         }
         val current = activeEntry ?: return null
-        if (current.entryId == null || current.generation != ctx.activeGeneration) {
+        if (current.entryId == null ||
+            current.overflowEpoch != overflowEpoch ||
+            current.generation != ctx.activeGeneration
+        ) {
             return null
         }
         return current
+    }
+
+    private fun canAcquireStoreActionLeaseLocked(
+        actionEpoch: Long,
+        actionGeneration: Long,
+    ): Boolean {
+        if (overflowWaiters > 0) {
+            return false
+        }
+        if (health === InterpreterHealth.ReaderFailed || health === InterpreterHealth.Stopped) {
+            return false
+        }
+        if (actionEpoch != overflowEpoch) {
+            return false
+        }
+        if (health === InterpreterHealth.DegradedOverflow && actionGeneration <= overflowGeneration) {
+            return false
+        }
+        return true
+    }
+
+    private fun acquireStoreActionLease(
+        actionEpoch: Long,
+        actionGeneration: Long,
+    ): Boolean = lock.withLock {
+        if (!canAcquireStoreActionLeaseLocked(actionEpoch, actionGeneration)) {
+            uncorrelatedEventCount++
+            false
+        } else {
+            check(inFlightStoreActions < Int.MAX_VALUE) { "In-flight store action counter overflow" }
+            inFlightStoreActions++
+            true
+        }
+    }
+
+    private fun releaseStoreActionLease(
+        onAppliedUpdate: (() -> Unit)? = null,
+    ) {
+        lock.withLock {
+            try {
+                onAppliedUpdate?.invoke()
+            } finally {
+                check(inFlightStoreActions > 0) { "In-flight store action counter underflow" }
+                inFlightStoreActions--
+                if (inFlightStoreActions == 0) {
+                    lock.signalAll()
+                }
+            }
+        }
     }
 
     private fun executeStoreAction(action: StoreAction) {
@@ -1084,15 +1312,26 @@ internal class MpvPlaybackEventInterpreter(
             }
 
             is StoreAction.Transition -> {
-                val result = stateStore.transitionTo(action.generation, action.nextState)
-                if (result is StateUpdateResult.Applied) {
-                    lock.withLock {
-                        val current = activeEntry
-                        if (current != null && current.generation == action.generation) {
-                            if (action.clearActiveOnApplied) {
-                                activeEntry = null
-                            } else if (action.onAppliedPhase != null) {
-                                current.phase = action.onAppliedPhase
+                if (!acquireStoreActionLease(action.overflowEpoch, action.generation)) {
+                    return
+                }
+                var applied = false
+                try {
+                    applied = stateStore.transitionTo(action.generation, action.nextState) is StateUpdateResult.Applied
+                } finally {
+                    releaseStoreActionLease {
+                        if (applied) {
+                            val current = activeEntry
+                            if (current != null &&
+                                current.generation == action.generation &&
+                                current.overflowEpoch == action.overflowEpoch &&
+                                current.overflowEpoch == overflowEpoch
+                            ) {
+                                if (action.clearActiveOnApplied) {
+                                    activeEntry = null
+                                } else if (action.onAppliedPhase != null) {
+                                    current.phase = action.onAppliedPhase
+                                }
                             }
                         }
                     }
@@ -1100,11 +1339,25 @@ internal class MpvPlaybackEventInterpreter(
             }
 
             is StoreAction.UpdatePosition -> {
-                stateStore.updatePosition(action.generation, action.position)
+                if (!acquireStoreActionLease(action.overflowEpoch, action.generation)) {
+                    return
+                }
+                try {
+                    stateStore.updatePosition(action.generation, action.position)
+                } finally {
+                    releaseStoreActionLease()
+                }
             }
 
             is StoreAction.UpdateDuration -> {
-                stateStore.updateDuration(action.generation, action.duration)
+                if (!acquireStoreActionLease(action.overflowEpoch, action.generation)) {
+                    return
+                }
+                try {
+                    stateStore.updateDuration(action.generation, action.duration)
+                } finally {
+                    releaseStoreActionLease()
+                }
             }
         }
     }
@@ -1176,6 +1429,7 @@ internal class MpvPlaybackEventInterpreter(
                     PendingCommand.GetProperty(
                         requestId = requestId,
                         generation = generation,
+                        overflowEpoch = overflowEpoch,
                         propertyName = EOF_REACHED_PROPERTY,
                         entryId = entryId,
                         purpose = GetPropertyPurpose.EofDisambiguation,
