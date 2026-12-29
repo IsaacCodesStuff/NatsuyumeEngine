@@ -21,9 +21,11 @@ class MpvRawEventAndSessionGuardsTest {
             hasEntryId = true
             entryId = 42L
             endReason = MpvNativeBridge.MPV_END_FILE_REASON_ERROR
+            endErrorCode = -13
             propertyFormat = MpvNativeBridge.MPV_FORMAT_DOUBLE
             propertyName = "time-pos"
             flagValue = true
+            int64Value = 12345L
             doubleValue = 12.34
             commandResultFormat = MpvNativeBridge.MPV_FORMAT_NODE_MAP
             commandResultSummary = "playlist_entry_id=int64=42"
@@ -40,9 +42,11 @@ class MpvRawEventAndSessionGuardsTest {
         assertFalse(event.hasEntryId)
         assertEquals(0L, event.entryId)
         assertEquals(0, event.endReason)
+        assertEquals(0, event.endErrorCode)
         assertEquals(MpvNativeBridge.MPV_FORMAT_NONE, event.propertyFormat)
         assertNull(event.propertyName)
         assertFalse(event.flagValue)
+        assertEquals(0L, event.int64Value)
         assertEquals(0.0, event.doubleValue)
         assertEquals(MpvNativeBridge.MPV_FORMAT_NONE, event.commandResultFormat)
         assertNull(event.commandResultSummary)
@@ -93,19 +97,34 @@ class MpvRawEventAndSessionGuardsTest {
         assertIs<EngineError.InvalidArgument>(
             assertIs<EngineResult.Failure>(session.observeProperty(0L, "pause", MpvNativeBridge.MPV_FORMAT_FLAG)).error,
         )
-        // Unsupported observe formats must be rejected before handle leasing
-        val unsupportedFormats = listOf(
-            MpvNativeBridge.MPV_FORMAT_INT64,
+        assertIs<EngineError.InvalidArgument>(
+            assertIs<EngineResult.Failure>(session.getPropertyAsync(0L, "pause", MpvNativeBridge.MPV_FORMAT_FLAG)).error,
+        )
+        assertIs<EngineError.InvalidArgument>(
+            assertIs<EngineResult.Failure>(session.getPropertyAsync(1L, "", MpvNativeBridge.MPV_FORMAT_FLAG)).error,
+        )
+        assertIs<EngineError.InvalidArgument>(
+            assertIs<EngineResult.Failure>(session.getPropertyAsync(1L, "pa\u00E9se", MpvNativeBridge.MPV_FORMAT_FLAG)).error,
+        )
+        // Unsupported observe formats must be rejected before handle leasing (INT64 is now supported)
+        val unsupportedObserveFormats = listOf(
             MpvNativeBridge.MPV_FORMAT_STRING,
             MpvNativeBridge.MPV_FORMAT_NODE_MAP,
             -1,
             99,
         )
-        for (format in unsupportedFormats) {
+        for (format in unsupportedObserveFormats) {
             val err = assertIs<EngineError.InvalidArgument>(
                 assertIs<EngineResult.Failure>(session.observeProperty(1L, "prop", format)).error,
             )
             assertEquals("format", err.parameter, "Expected format rejection for $format")
+        }
+        // getPropertyAsync rejects MPV_FORMAT_NONE in addition to unsupported observe formats
+        for (format in listOf(MpvNativeBridge.MPV_FORMAT_NONE) + unsupportedObserveFormats) {
+            val err = assertIs<EngineError.InvalidArgument>(
+                assertIs<EngineResult.Failure>(session.getPropertyAsync(1L, "prop", format)).error,
+            )
+            assertEquals("format", err.parameter, "Expected getPropertyAsync format rejection for $format")
         }
         // Invalid timeouts (NaN, Infinity, negative infinite, above MAX_WAIT_TIMEOUT_SECONDS) must reset outEvent
         val invalidTimeouts = listOf(
@@ -156,6 +175,12 @@ class MpvRawEventAndSessionGuardsTest {
         assertEquals(
             "NoHandle",
             assertIs<EngineError.InvalidState>(
+                assertIs<EngineResult.Failure>(session.getPropertyAsync(1L, "playlist-count", MpvNativeBridge.MPV_FORMAT_INT64)).error,
+            ).currentState,
+        )
+        assertEquals(
+            "NoHandle",
+            assertIs<EngineError.InvalidState>(
                 assertIs<EngineResult.Failure>(session.waitEvent(0.0, event)).error,
             ).currentState,
         )
@@ -166,6 +191,12 @@ class MpvRawEventAndSessionGuardsTest {
             "Destroyed",
             assertIs<EngineError.InvalidState>(
                 assertIs<EngineResult.Failure>(session.commandAsync(1L, arrayOf("stop"))).error,
+            ).currentState,
+        )
+        assertEquals(
+            "Destroyed",
+            assertIs<EngineError.InvalidState>(
+                assertIs<EngineResult.Failure>(session.getPropertyAsync(1L, "pause", MpvNativeBridge.MPV_FORMAT_FLAG)).error,
             ).currentState,
         )
         assertFalse(session.wakeup())

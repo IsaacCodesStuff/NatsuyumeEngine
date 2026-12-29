@@ -57,7 +57,15 @@ internal object MpvNativeBridge {
     const val MAX_WAIT_TIMEOUT_SECONDS = 5.0
 
     internal fun isSupportedObserveFormat(format: Int): Boolean =
-        format == MPV_FORMAT_NONE || format == MPV_FORMAT_FLAG || format == MPV_FORMAT_DOUBLE
+        format == MPV_FORMAT_NONE ||
+            format == MPV_FORMAT_FLAG ||
+            format == MPV_FORMAT_INT64 ||
+            format == MPV_FORMAT_DOUBLE
+
+    internal fun isSupportedGetPropertyFormat(format: Int): Boolean =
+        format == MPV_FORMAT_FLAG ||
+            format == MPV_FORMAT_INT64 ||
+            format == MPV_FORMAT_DOUBLE
 
     private val loadLock = Any()
 
@@ -145,6 +153,14 @@ internal object MpvNativeBridge {
     internal external fun nativeAbortAsyncCommand(handle: Long, requestId: Long)
 
     @JvmStatic
+    internal external fun nativeGetPropertyAsync(
+        handle: Long,
+        requestId: Long,
+        name: String,
+        format: Int,
+    ): Int
+
+    @JvmStatic
     internal external fun nativeObserveProperty(
         handle: Long,
         replyUserdata: Long,
@@ -179,10 +195,16 @@ internal class MpvRawEvent {
     var hasEntryId: Boolean = false
     var entryId: Long = 0L
     var endReason: Int = 0
+    /**
+     * Error code copied from `mpv_event_end_file.error` for `MPV_EVENT_END_FILE` events.
+     * Distinct from [errorCode], which carries `mpv_event.error` for async replies.
+     */
+    var endErrorCode: Int = 0
 
     var propertyFormat: Int = MpvNativeBridge.MPV_FORMAT_NONE
     var propertyName: String? = null
     var flagValue: Boolean = false
+    var int64Value: Long = 0L
     var doubleValue: Double = 0.0
 
     var commandResultFormat: Int = MpvNativeBridge.MPV_FORMAT_NONE
@@ -198,9 +220,11 @@ internal class MpvRawEvent {
         hasEntryId = false
         entryId = 0L
         endReason = 0
+        endErrorCode = 0
         propertyFormat = MpvNativeBridge.MPV_FORMAT_NONE
         propertyName = null
         flagValue = false
+        int64Value = 0L
         doubleValue = 0.0
         commandResultFormat = MpvNativeBridge.MPV_FORMAT_NONE
         commandResultSummary = null
@@ -419,6 +443,38 @@ internal class JvmMpvBootstrapSession : MpvBootstrapSession, MpvEventSource {
         return mapNativeResult(leased, op, "mpv_set_property_async('$name'=$value) failed")
     }
 
+    internal fun getPropertyAsync(
+        requestId: Long,
+        name: String,
+        format: Int,
+    ): EngineResult<Unit> {
+        if (requestId <= 0L) {
+            return EngineResult.Failure(
+                EngineError.InvalidArgument(
+                    parameter = "requestId",
+                    message = "Async property requestId must be positive: $requestId",
+                ),
+            )
+        }
+        if (!MpvNativeBridge.isSupportedGetPropertyFormat(format)) {
+            return EngineResult.Failure(
+                EngineError.InvalidArgument(
+                    parameter = "format",
+                    message = "Unsupported async get_property format: $format (supported: FLAG, INT64, DOUBLE)",
+                ),
+            )
+        }
+        val validation = validateAsciiOptionString("property.name", name, allowEmpty = false)
+        if (validation is EngineResult.Failure) {
+            return validation
+        }
+        val op = "mpv_get_property_async:$name"
+        val leased = handleGate.withActiveHandle(op) { activeHandle ->
+            MpvNativeBridge.nativeGetPropertyAsync(activeHandle, requestId, name, format)
+        }
+        return mapNativeResult(leased, op, "mpv_get_property_async('$name') failed")
+    }
+
     internal fun observeProperty(
         replyUserdata: Long,
         name: String,
@@ -436,7 +492,7 @@ internal class JvmMpvBootstrapSession : MpvBootstrapSession, MpvEventSource {
             return EngineResult.Failure(
                 EngineError.InvalidArgument(
                     parameter = "format",
-                    message = "Unsupported property observe format: $format (supported: NONE, FLAG, DOUBLE)",
+                    message = "Unsupported property observe format: $format (supported: NONE, FLAG, INT64, DOUBLE)",
                 ),
             )
         }

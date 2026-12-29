@@ -209,6 +209,18 @@ bool isSupportedObserveFormat(jint format) {
     switch (format) {
         case MPV_FORMAT_NONE:
         case MPV_FORMAT_FLAG:
+        case MPV_FORMAT_INT64:
+        case MPV_FORMAT_DOUBLE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isSupportedGetPropertyFormat(jint format) {
+    switch (format) {
+        case MPV_FORMAT_FLAG:
+        case MPV_FORMAT_INT64:
         case MPV_FORMAT_DOUBLE:
             return true;
         default:
@@ -517,6 +529,37 @@ void JNICALL nativeAbortAsyncCommand(
     mpv_abort_async_command(ctx, static_cast<uint64_t>(requestId));
 }
 
+jint JNICALL nativeGetPropertyAsync(
+    JNIEnv* env,
+    jclass,
+    jlong rawHandle,
+    jlong requestId,
+    jstring jName,
+    jint format
+) {
+    mpv_handle* ctx = toMpvHandle(rawHandle);
+    if (ctx == nullptr || requestId <= 0 || jName == nullptr || !isSupportedGetPropertyFormat(format)) {
+        return MPV_ERROR_INVALID_PARAMETER;
+    }
+
+    ScopedUtfChars name(env, jName);
+    if (name.get() == nullptr) {
+        return MPV_ERROR_GENERIC;
+    }
+    if (!isValidNonNulAscii(env, jName, name.get(), /*allowEmpty=*/false)) {
+        return MPV_ERROR_INVALID_PARAMETER;
+    }
+
+    return static_cast<jint>(
+        mpv_get_property_async(
+            ctx,
+            static_cast<uint64_t>(requestId),
+            name.get(),
+            static_cast<mpv_format>(format)
+        )
+    );
+}
+
 jint JNICALL nativeObserveProperty(
     JNIEnv* env,
     jclass,
@@ -599,7 +642,8 @@ jint JNICALL nativeWaitEvent(
                 const auto* end = static_cast<const mpv_event_end_file*>(ev->data);
                 ok = setBooleanField(env, eventClass, outEvent, "hasEntryId", JNI_TRUE)
                     && setLongField(env, eventClass, outEvent, "entryId", static_cast<jlong>(end->playlist_entry_id))
-                    && setIntField(env, eventClass, outEvent, "endReason", static_cast<jint>(end->reason));
+                    && setIntField(env, eventClass, outEvent, "endReason", static_cast<jint>(end->reason))
+                    && setIntField(env, eventClass, outEvent, "endErrorCode", static_cast<jint>(end->error));
                 break;
             }
 
@@ -616,6 +660,9 @@ jint JNICALL nativeWaitEvent(
                     if (prop->format == MPV_FORMAT_FLAG) {
                         const int flag = *static_cast<const int*>(prop->data);
                         ok = setBooleanField(env, eventClass, outEvent, "flagValue", flag != 0 ? JNI_TRUE : JNI_FALSE);
+                    } else if (prop->format == MPV_FORMAT_INT64) {
+                        const int64_t value = *static_cast<const int64_t*>(prop->data);
+                        ok = setLongField(env, eventClass, outEvent, "int64Value", static_cast<jlong>(value));
                     } else if (prop->format == MPV_FORMAT_DOUBLE) {
                         const double value = *static_cast<const double*>(prop->data);
                         ok = setDoubleField(env, eventClass, outEvent, "doubleValue", static_cast<jdouble>(value));
@@ -766,6 +813,11 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
             const_cast<char*>("nativeAbortAsyncCommand$natsuyume_engine"),
             const_cast<char*>("(JJ)V"),
             toFnPtr(&nativeAbortAsyncCommand),
+        },
+        {
+            const_cast<char*>("nativeGetPropertyAsync$natsuyume_engine"),
+            const_cast<char*>("(JJLjava/lang/String;I)I"),
+            toFnPtr(&nativeGetPropertyAsync),
         },
         {
             const_cast<char*>("nativeObserveProperty$natsuyume_engine"),

@@ -184,9 +184,12 @@ class MpvEventReaderTest {
         source.enqueue(FakeStep.Event { it.eventId = MpvNativeBridge.MPV_EVENT_NONE })
         source.enqueue(
             FakeStep.Event { ev ->
-                ev.eventId = MpvNativeBridge.MPV_EVENT_START_FILE
+                ev.eventId = MpvNativeBridge.MPV_EVENT_END_FILE
                 ev.hasEntryId = true
                 ev.entryId = 7L
+                ev.endReason = MpvNativeBridge.MPV_END_FILE_REASON_ERROR
+                ev.errorCode = 0
+                ev.endErrorCode = -13
             },
         )
         source.enqueue(
@@ -196,6 +199,15 @@ class MpvEventReaderTest {
                 ev.propertyFormat = MpvNativeBridge.MPV_FORMAT_DOUBLE
                 ev.propertyName = "duration"
                 ev.doubleValue = 42.5
+            },
+        )
+        source.enqueue(
+            FakeStep.Event { ev ->
+                ev.eventId = MpvNativeBridge.MPV_EVENT_GET_PROPERTY_REPLY
+                ev.replyUserdata = 15L
+                ev.propertyFormat = MpvNativeBridge.MPV_FORMAT_INT64
+                ev.propertyName = "playlist-count"
+                ev.int64Value = 3L
             },
         )
         source.enqueue(FakeStep.Event { it.eventId = MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW })
@@ -230,29 +242,42 @@ class MpvEventReaderTest {
         assertEquals(MpvEventReaderState.Stopped, reader.currentState())
         assertEquals(MpvEventReaderExit.ShutdownEventReceived, exitRef.get())
         assertEquals(MpvEventReaderExit.ShutdownEventReceived, reader.terminalExit())
-        assertEquals(5, received.size)
+        assertEquals(6, received.size)
 
         // Verify earlier snapshots were not mutated by subsequent reusable MpvRawEvent resets.
-        assertEquals(MpvNativeBridge.MPV_EVENT_START_FILE, received[0].eventId)
+        assertEquals(MpvNativeBridge.MPV_EVENT_END_FILE, received[0].eventId)
         assertTrue(received[0].hasEntryId)
         assertEquals(7L, received[0].entryId)
+        assertEquals(MpvNativeBridge.MPV_END_FILE_REASON_ERROR, received[0].endReason)
+        assertEquals(0, received[0].errorCode)
+        assertEquals(-13, received[0].endErrorCode)
         assertNull(received[0].propertyName)
 
         assertEquals(MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE, received[1].eventId)
         assertEquals(11L, received[1].replyUserdata)
         assertEquals("duration", received[1].propertyName)
         assertEquals(42.5, received[1].doubleValue)
+        assertEquals(0L, received[1].int64Value)
+        assertEquals(0, received[1].endErrorCode)
         assertFalse(received[1].hasEntryId)
 
-        assertEquals(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW, received[2].eventId)
+        assertEquals(MpvNativeBridge.MPV_EVENT_GET_PROPERTY_REPLY, received[2].eventId)
+        assertEquals(15L, received[2].replyUserdata)
+        assertEquals(MpvNativeBridge.MPV_FORMAT_INT64, received[2].propertyFormat)
+        assertEquals("playlist-count", received[2].propertyName)
+        assertEquals(3L, received[2].int64Value)
+        assertEquals(0.0, received[2].doubleValue)
 
-        assertEquals(MpvNativeBridge.MPV_EVENT_COMMAND_REPLY, received[3].eventId)
-        assertEquals(22L, received[3].replyUserdata)
-        assertTrue(received[3].hasLoadfileEntryId)
-        assertEquals(7L, received[3].loadfileEntryId)
-        assertEquals("playlist_entry_id=int64=7", received[3].commandResultSummary)
+        assertEquals(MpvNativeBridge.MPV_EVENT_QUEUE_OVERFLOW, received[3].eventId)
+        assertEquals(0L, received[3].int64Value)
 
-        assertEquals(MpvNativeBridge.MPV_EVENT_SHUTDOWN, received[4].eventId)
+        assertEquals(MpvNativeBridge.MPV_EVENT_COMMAND_REPLY, received[4].eventId)
+        assertEquals(22L, received[4].replyUserdata)
+        assertTrue(received[4].hasLoadfileEntryId)
+        assertEquals(7L, received[4].loadfileEntryId)
+        assertEquals("playlist_entry_id=int64=7", received[4].commandResultSummary)
+
+        assertEquals(MpvNativeBridge.MPV_EVENT_SHUTDOWN, received[5].eventId)
     }
 
     @Test

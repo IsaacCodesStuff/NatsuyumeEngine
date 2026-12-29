@@ -49,6 +49,7 @@ class MpvNativePrimitivesIntegrationTest {
         assertEquals(-4, MpvNativeBridge.nativeCommandAsync(0L, 1L, arrayOf("stop")))
         assertEquals(-4, MpvNativeBridge.nativeSetPropertyFlagAsync(0L, 1L, "pause", true))
         assertEquals(-4, MpvNativeBridge.nativeObserveProperty(0L, 1L, "pause", MpvNativeBridge.MPV_FORMAT_FLAG))
+        assertEquals(-4, MpvNativeBridge.nativeGetPropertyAsync(0L, 1L, "pause", MpvNativeBridge.MPV_FORMAT_FLAG))
         assertEquals(-4, MpvNativeBridge.nativeWaitEvent(0L, 0.0, event))
         assertEquals(MpvNativeBridge.MPV_EVENT_NONE, event.eventId)
 
@@ -87,18 +88,37 @@ class MpvNativePrimitivesIntegrationTest {
                 EngineResult.Success(Unit),
                 session.observeProperty(3L, "volume", MpvNativeBridge.MPV_FORMAT_DOUBLE),
             )
+            assertEquals(
+                EngineResult.Success(Unit),
+                session.observeProperty(4L, "playlist-count", MpvNativeBridge.MPV_FORMAT_INT64),
+            )
 
             // Unsupported observe formats are rejected
             for (format in listOf(
-                MpvNativeBridge.MPV_FORMAT_INT64,
                 MpvNativeBridge.MPV_FORMAT_STRING,
                 MpvNativeBridge.MPV_FORMAT_NODE_MAP,
             )) {
                 val unsupported = assertIs<EngineResult.Failure>(
-                    session.observeProperty(4L, "pause", format),
+                    session.observeProperty(5L, "pause", format),
                 )
                 assertIs<EngineError.InvalidArgument>(unsupported.error)
             }
+
+            // getPropertyAsync rejects MPV_FORMAT_NONE and unsupported formats
+            for (format in listOf(
+                MpvNativeBridge.MPV_FORMAT_NONE,
+                MpvNativeBridge.MPV_FORMAT_STRING,
+                MpvNativeBridge.MPV_FORMAT_NODE_MAP,
+            )) {
+                val unsupported = assertIs<EngineResult.Failure>(
+                    session.getPropertyAsync(6L, "pause", format),
+                )
+                assertIs<EngineError.InvalidArgument>(unsupported.error)
+            }
+
+            // Direct JNI guard rejects reserved requestId=0 and MPV_FORMAT_NONE on getPropertyAsync
+            assertEquals(-4, MpvNativeBridge.nativeGetPropertyAsync(0L, 0L, "pause", MpvNativeBridge.MPV_FORMAT_FLAG))
+            assertEquals(-4, MpvNativeBridge.nativeGetPropertyAsync(0L, 1L, "pause", MpvNativeBridge.MPV_FORMAT_NONE))
         } finally {
             session.destroy()
         }
@@ -372,5 +392,243 @@ class MpvNativePrimitivesIntegrationTest {
             session.destroy()
             Files.deleteIfExists(tempDir)
         }
+    }
+
+    @Test
+    fun endFileErrorCodeIsCopiedSeparatelyFromEventErrorAndResetOnReuse() {
+        val tempDir = Files.createTempDirectory("natsuyume-m54a-enderr-")
+        val missingPath = tempDir.resolve("definitely_missing.wav").toAbsolutePath().toString()
+        val session = createInitializedSession()
+        val event = MpvRawEvent()
+        try {
+            assertEquals(EngineResult.Success(Unit), session.loadFileAsync(50L, missingPath, "replace"))
+
+            var sawReply = false
+            var sawEndFileError = false
+            var observedEndErrorCode = 0
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < deadline && !(sawReply && sawEndFileError)) {
+                assertEquals(EngineResult.Success(Unit), session.waitEvent(0.25, event))
+                when (event.eventId) {
+                    MpvNativeBridge.MPV_EVENT_COMMAND_REPLY -> {
+                        if (event.replyUserdata == 50L) {
+                            assertEquals(0, event.errorCode)
+                            assertEquals(0, event.endErrorCode)
+                            sawReply = true
+                        }
+                    }
+
+                    MpvNativeBridge.MPV_EVENT_END_FILE -> {
+                        if (event.endReason == MpvNativeBridge.MPV_END_FILE_REASON_ERROR) {
+                            assertEquals(0, event.errorCode, "mpv_event.error must remain distinct from mpv_event_end_file.error")
+                            assertTrue(
+                                event.endErrorCode < 0,
+                                "Expected negative mpv_error in endErrorCode, got ${event.endErrorCode}",
+                            )
+                            observedEndErrorCode = event.endErrorCode
+                            sawEndFileError = true
+                        }
+                    }
+                }
+            }
+            assertTrue(sawReply, "Expected COMMAND_REPLY for missing file")
+            assertTrue(sawEndFileError, "Expected END_FILE(ERROR) for missing file")
+            println("[M5.4a END_FILE] endErrorCode=$observedEndErrorCode (${MpvNativeBridge.nativeErrorString(observedEndErrorCode)})")
+
+            // Drain any remaining queued events, then verify DTO reuse resets endErrorCode & int64Value
+            event.endErrorCode = -13
+            event.int64Value = 999L
+            var sawNone = false
+            val drainDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (System.nanoTime() < drainDeadline) {
+                assertEquals(EngineResult.Success(Unit), session.waitEvent(0.0, event))
+                if (event.eventId == MpvNativeBridge.MPV_EVENT_NONE) {
+                    assertEquals(0, event.endErrorCode)
+                    assertEquals(0L, event.int64Value)
+                    sawNone = true
+                    break
+                }
+                event.endErrorCode = -13
+                event.int64Value = 999L
+            }
+            assertTrue(sawNone, "Expected MPV_EVENT_NONE while verifying DTO reset")
+        } finally {
+            session.destroy()
+            Files.deleteIfExists(tempDir)
+        }
+    }
+
+    @Test
+    fun getPropertyAsyncPreservesRequestIdsSupportsInt64AndReportsPlaylistEntryIdAvailability() {
+        val tempDir = Files.createTempDirectory("natsuyume-m54a-getprop-")
+        val wavPath = tempDir.resolve("tone.wav")
+        // Write minimal 200ms silent PCM WAV (8000 Hz, mono, 16-bit)
+        val dataSize = 8000 * 2 * 200 / 1000
+        val wav = java.nio.ByteBuffer.allocate(44 + dataSize).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(36 + dataSize)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16)
+            putShort(1)
+            putShort(1)
+            putInt(8000)
+            putInt(16000)
+            putShort(2)
+            putShort(16)
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(dataSize)
+        }
+        Files.write(wavPath, wav.array())
+
+        val session = createInitializedSession()
+        val event = MpvRawEvent()
+        try {
+            assertEquals(EngineResult.Success(Unit), session.loadFileAsync(60L, wavPath.toAbsolutePath().toString(), "replace"))
+            var loaded = false
+            var startEntryId = -1L
+            val dlLoad = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < dlLoad && !loaded) {
+                assertEquals(EngineResult.Success(Unit), session.waitEvent(0.25, event))
+                if (event.eventId == MpvNativeBridge.MPV_EVENT_START_FILE && event.hasEntryId) {
+                    startEntryId = event.entryId
+                } else if (event.eventId == MpvNativeBridge.MPV_EVENT_FILE_LOADED) {
+                    loaded = true
+                }
+            }
+            assertTrue(loaded && startEntryId > 0L, "Expected WAV file to load with positive startEntryId")
+
+            assertEquals(EngineResult.Success(Unit), session.getPropertyAsync(101L, "pause", MpvNativeBridge.MPV_FORMAT_FLAG))
+            assertEquals(EngineResult.Success(Unit), session.getPropertyAsync(102L, "volume", MpvNativeBridge.MPV_FORMAT_DOUBLE))
+            assertEquals(EngineResult.Success(Unit), session.getPropertyAsync(103L, "playlist-count", MpvNativeBridge.MPV_FORMAT_INT64))
+            assertEquals(EngineResult.Success(Unit), session.getPropertyAsync(104L, "playlist-entry-id", MpvNativeBridge.MPV_FORMAT_INT64))
+            assertEquals(EngineResult.Success(Unit), session.getPropertyAsync(105L, "playlist/0/id", MpvNativeBridge.MPV_FORMAT_INT64))
+            assertEquals(EngineResult.Success(Unit), session.getPropertyAsync(106L, "nonexistent-natsuyume-prop", MpvNativeBridge.MPV_FORMAT_INT64))
+
+            // Also verify observeProperty with INT64 works on real libmpv
+            assertEquals(EngineResult.Success(Unit), session.observeProperty(201L, "playlist-count", MpvNativeBridge.MPV_FORMAT_INT64))
+
+            val seenReplies = mutableSetOf<Long>()
+            var sawObservedCount = false
+            var playlistEntryIdReplyErr: Int? = null
+            var playlistEntryIdReplyVal: Long? = null
+            var playlist0IdVal: Long? = null
+            val dl = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < dl && (seenReplies.size < 6 || !sawObservedCount)) {
+                assertEquals(EngineResult.Success(Unit), session.waitEvent(0.25, event))
+                if (event.eventId == MpvNativeBridge.MPV_EVENT_GET_PROPERTY_REPLY) {
+                    when (event.replyUserdata) {
+                        101L -> {
+                            assertEquals(0, event.errorCode)
+                            assertEquals("pause", event.propertyName)
+                            assertEquals(MpvNativeBridge.MPV_FORMAT_FLAG, event.propertyFormat)
+                            assertFalse(event.flagValue)
+                            assertEquals(0L, event.int64Value)
+                            seenReplies.add(101L)
+                        }
+
+                        102L -> {
+                            assertEquals(0, event.errorCode)
+                            assertEquals("volume", event.propertyName)
+                            assertEquals(MpvNativeBridge.MPV_FORMAT_DOUBLE, event.propertyFormat)
+                            assertEquals(100.0, event.doubleValue)
+                            assertEquals(0L, event.int64Value)
+                            seenReplies.add(102L)
+                        }
+
+                        103L -> {
+                            assertEquals(0, event.errorCode)
+                            assertEquals("playlist-count", event.propertyName)
+                            assertEquals(MpvNativeBridge.MPV_FORMAT_INT64, event.propertyFormat)
+                            assertEquals(1L, event.int64Value)
+                            assertEquals(0.0, event.doubleValue)
+                            seenReplies.add(103L)
+                        }
+
+                        104L -> {
+                            playlistEntryIdReplyErr = event.errorCode
+                            playlistEntryIdReplyVal = if (event.propertyFormat == MpvNativeBridge.MPV_FORMAT_INT64) event.int64Value else null
+                            println(
+                                "[M5.4a playlist-entry-id] err=${event.errorCode} (${MpvNativeBridge.nativeErrorString(event.errorCode)}) " +
+                                    "fmt=${event.propertyFormat} int64=${event.int64Value}",
+                            )
+                            seenReplies.add(104L)
+                        }
+
+                        105L -> {
+                            assertEquals(0, event.errorCode)
+                            assertEquals("playlist/0/id", event.propertyName)
+                            assertEquals(MpvNativeBridge.MPV_FORMAT_INT64, event.propertyFormat)
+                            playlist0IdVal = event.int64Value
+                            assertEquals(startEntryId, event.int64Value)
+                            seenReplies.add(105L)
+                        }
+
+                        106L -> {
+                            assertTrue(event.errorCode < 0, "Expected error for nonexistent property")
+                            // Verified on libmpv 2.6.0: GET_PROPERTY_REPLY errors echo the requested format
+                            // with null data, so callers must check errorCode >= 0 before trusting propertyFormat.
+                            assertEquals(MpvNativeBridge.MPV_FORMAT_INT64, event.propertyFormat)
+                            assertEquals(0L, event.int64Value)
+                            seenReplies.add(106L)
+                        }
+                    }
+                } else if (event.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && event.replyUserdata == 201L) {
+                    assertEquals("playlist-count", event.propertyName)
+                    assertEquals(MpvNativeBridge.MPV_FORMAT_INT64, event.propertyFormat)
+                    assertEquals(1L, event.int64Value)
+                    sawObservedCount = true
+                }
+            }
+            assertEquals(setOf(101L, 102L, 103L, 104L, 105L, 106L), seenReplies)
+            assertTrue(sawObservedCount, "Expected observed playlist-count INT64 property change")
+            println(
+                "[M5.4a summary] startEntryId=$startEntryId playlist/0/id=$playlist0IdVal " +
+                    "playlist-entry-id(err=$playlistEntryIdReplyErr val=$playlistEntryIdReplyVal)",
+            )
+        } finally {
+            session.destroy()
+            Files.deleteIfExists(wavPath)
+            Files.deleteIfExists(tempDir)
+        }
+    }
+
+    @Test
+    fun concurrentGetPropertyAsyncAndDestroyCompleteCleanlyWithoutCrashing() {
+        val session = createInitializedSession()
+        val done = CountDownLatch(1)
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+        val thrown = AtomicReference<Throwable?>()
+        val worker = Thread {
+            try {
+                var reqId = 1L
+                while (!stop.get() && reqId < 10_000L) {
+                    val res = session.getPropertyAsync(reqId++, "playlist-count", MpvNativeBridge.MPV_FORMAT_INT64)
+                    if (res is EngineResult.Failure) {
+                        assertIs<EngineError.InvalidState>(res.error)
+                        break
+                    }
+                }
+            } catch (t: Throwable) {
+                thrown.compareAndSet(null, t)
+            } finally {
+                done.countDown()
+            }
+        }
+        try {
+            worker.start()
+            session.destroy()
+            stop.set(true)
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+        } finally {
+            stop.set(true)
+            session.destroy()
+            worker.join(5_000L)
+        }
+        assertNull(thrown.get())
+        assertFalse(worker.isAlive)
+        assertIs<EngineError.InvalidState>(
+            assertIs<EngineResult.Failure>(session.getPropertyAsync(1L, "pause", MpvNativeBridge.MPV_FORMAT_FLAG)).error,
+        )
     }
 }

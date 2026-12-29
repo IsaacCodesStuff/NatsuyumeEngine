@@ -593,4 +593,468 @@ class MpvBehaviorExperimentsIntegrationTest {
             }
         }
     }
+
+    @Test
+    fun experimentE_pauseResetApproachesForAutoPlayReplacement() = withTempDir("natsuyume-expE-") { dir ->
+        val fileA = dir.resolve("a.wav")
+        val fileB = dir.resolve("b.wav")
+        writeSilentWav(fileA, durationMs = 2000)
+        writeSilentWav(fileB, durationMs = 2000)
+
+        fun drainProperties(
+            session: JvmMpvBootstrapSession,
+            ev: MpvRawEvent,
+            timeoutMs: Long,
+            onEvent: (MpvRawEvent) -> Unit,
+            done: () -> Boolean,
+        ): Boolean {
+            val dl = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            while (System.nanoTime() < dl && !done()) {
+                assertEquals(EngineResult.Success(Unit), session.waitEvent(0.25, ev))
+                if (ev.eventId == MpvNativeBridge.MPV_EVENT_NONE) continue
+                onEvent(ev)
+            }
+            return done()
+        }
+
+        // E1: Per-file option `loadfile <path> replace -1 pause=no` when replacing a PAUSED track (3 iterations)
+        withSession { session ->
+            val ev = MpvRawEvent()
+            assertEquals(EngineResult.Success(Unit), session.observeProperty(1L, "pause", MpvNativeBridge.MPV_FORMAT_FLAG))
+            assertEquals(EngineResult.Success(Unit), session.observeProperty(2L, "core-idle", MpvNativeBridge.MPV_FORMAT_FLAG))
+            var currentPause: Boolean? = null
+            var currentCoreIdle: Boolean? = null
+            assertTrue(
+                drainProperties(
+                    session,
+                    ev,
+                    5_000L,
+                    onEvent = {
+                        if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                            if (it.propertyName == "pause") currentPause = it.flagValue
+                            if (it.propertyName == "core-idle") currentCoreIdle = it.flagValue
+                        }
+                    },
+                    done = { currentPause != null },
+                ),
+            )
+
+            repeat(3) { iter ->
+                val log = mutableListOf<String>()
+                val reqA = (iter * 100 + 1).toLong()
+                val reqPauseA = (iter * 100 + 2).toLong()
+                val reqB = (iter * 100 + 3).toLong()
+                val reqStopB = (iter * 100 + 4).toLong()
+                val reqGetPauseAfterStop = (iter * 100 + 5).toLong()
+
+                // Ensure unpaused baseline before A (in case previous stop restored pause=true!)
+                if (currentPause == true) {
+                    val reqUnpause = (iter * 100 + 9).toLong()
+                    assertEquals(EngineResult.Success(Unit), session.setPropertyFlagAsync(reqUnpause, "pause", false))
+                    var replied = false
+                    assertTrue(
+                        drainProperties(
+                            session,
+                            ev,
+                            5_000L,
+                            onEvent = {
+                                log.add(formatEvent(it))
+                                if (it.eventId == MpvNativeBridge.MPV_EVENT_SET_PROPERTY_REPLY && it.replyUserdata == reqUnpause) replied = true
+                                if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause" && it.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                                    currentPause = it.flagValue
+                                }
+                            },
+                            done = { replied && currentPause == false },
+                        ),
+                    )
+                }
+
+                // Load A and pause it
+                assertEquals(EngineResult.Success(Unit), session.loadFileAsync(reqA, fileA.toString(), "replace"))
+                var entryA = -1L
+                var loadedA = false
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_START_FILE && it.hasEntryId) entryA = it.entryId
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_FILE_LOADED) loadedA = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause" && it.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                                currentPause = it.flagValue
+                            }
+                        },
+                        done = { loadedA && entryA > 0L },
+                    ),
+                )
+
+                assertEquals(EngineResult.Success(Unit), session.setPropertyFlagAsync(reqPauseA, "pause", true))
+                var pauseAReplied = false
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_SET_PROPERTY_REPLY && it.replyUserdata == reqPauseA) pauseAReplied = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause" && it.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                                currentPause = it.flagValue
+                            }
+                        },
+                        done = { pauseAReplied && currentPause == true },
+                    ),
+                )
+
+                // Replace paused A with B using per-file option pause=no
+                assertEquals(
+                    EngineResult.Success(Unit),
+                    session.commandAsync(reqB, arrayOf("loadfile", fileB.toString(), "replace", "-1", "pause=no")),
+                )
+                var replyB = false
+                var entryB = -1L
+                var endA = false
+                var pauseFalseBeforeEndA = false
+                var loadedB = false
+                var pauseAfterB: Boolean? = currentPause
+                var replyBErr = 0
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            log.add(formatEvent(it))
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_COMMAND_REPLY && it.replyUserdata == reqB) {
+                                replyB = true
+                                replyBErr = it.errorCode
+                            }
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_START_FILE && it.hasEntryId && it.entryId != entryA) {
+                                entryB = it.entryId
+                            }
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_END_FILE && it.hasEntryId && it.entryId == entryA) {
+                                endA = true
+                            }
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_FILE_LOADED) {
+                                loadedB = true
+                            }
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                                if (it.propertyName == "pause") {
+                                    currentPause = it.flagValue
+                                    pauseAfterB = it.flagValue
+                                    if (!it.flagValue && !endA) pauseFalseBeforeEndA = true
+                                }
+                                if (it.propertyName == "core-idle") currentCoreIdle = it.flagValue
+                            }
+                        },
+                        done = { replyB && endA && entryB > 0L && loadedB },
+                    ),
+                )
+                // Brief non-blocking drain for coalesced property updates
+                while (true) {
+                    assertEquals(EngineResult.Success(Unit), session.waitEvent(0.0, ev))
+                    if (ev.eventId == MpvNativeBridge.MPV_EVENT_NONE) break
+                    log.add(formatEvent(ev))
+                    if (ev.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && ev.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                        if (ev.propertyName == "pause") {
+                            currentPause = ev.flagValue
+                            pauseAfterB = ev.flagValue
+                        }
+                        if (ev.propertyName == "core-idle") currentCoreIdle = ev.flagValue
+                    }
+                }
+
+                // Stop B and wait for END_FILE(entryB) before querying whether libmpv restored global pause=true
+                assertEquals(EngineResult.Success(Unit), session.commandAsync(reqStopB, arrayOf("stop")))
+                var stopReplied = false
+                var endB = false
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            log.add(formatEvent(it))
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_COMMAND_REPLY && it.replyUserdata == reqStopB) stopReplied = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_END_FILE && it.hasEntryId && it.entryId == entryB) endB = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause" && it.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                                currentPause = it.flagValue
+                            }
+                        },
+                        done = { stopReplied && endB },
+                    ),
+                )
+                assertEquals(EngineResult.Success(Unit), session.getPropertyAsync(reqGetPauseAfterStop, "pause", MpvNativeBridge.MPV_FORMAT_FLAG))
+                var pauseAfterStop: Boolean? = null
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            log.add(formatEvent(it))
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_GET_PROPERTY_REPLY && it.replyUserdata == reqGetPauseAfterStop) {
+                                pauseAfterStop = it.flagValue
+                                currentPause = it.flagValue
+                            }
+                        },
+                        done = { pauseAfterStop != null },
+                    ),
+                )
+                println(
+                    "[EXP-E1 per-file pause=no (from paused) iter=$iter] replyBErr=$replyBErr " +
+                        "pauseFalseBeforeEndA=$pauseFalseBeforeEndA pauseAfterB=$pauseAfterB " +
+                        "coreIdleAfterB=$currentCoreIdle pauseAfterStop=$pauseAfterStop | ${log.joinToString(" | ")}",
+                )
+                assertEquals(0, replyBErr)
+            }
+
+            // E2: Per-file option `loadfile <path> replace -1 pause=no` when replacing a PLAYING track
+            val logE2 = mutableListOf<String>()
+            if (currentPause == true) {
+                assertEquals(EngineResult.Success(Unit), session.setPropertyFlagAsync(400L, "pause", false))
+                var ok = false
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_SET_PROPERTY_REPLY && it.replyUserdata == 400L) ok = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause") currentPause = it.flagValue
+                        },
+                        done = { ok && currentPause == false },
+                    ),
+                )
+            }
+            assertEquals(EngineResult.Success(Unit), session.loadFileAsync(401L, fileA.toString(), "replace"))
+            var loadedA2 = false
+            assertTrue(
+                drainProperties(
+                    session,
+                    ev,
+                    5_000L,
+                    onEvent = {
+                        if (it.eventId == MpvNativeBridge.MPV_EVENT_FILE_LOADED) loadedA2 = true
+                    },
+                    done = { loadedA2 },
+                ),
+            )
+            assertEquals(
+                EngineResult.Success(Unit),
+                session.commandAsync(402L, arrayOf("loadfile", fileB.toString(), "replace", "-1", "pause=no")),
+            )
+            var loadedB2 = false
+            var reply402 = false
+            assertTrue(
+                drainProperties(
+                    session,
+                    ev,
+                    5_000L,
+                    onEvent = {
+                        logE2.add(formatEvent(it))
+                        if (it.eventId == MpvNativeBridge.MPV_EVENT_COMMAND_REPLY && it.replyUserdata == 402L) reply402 = true
+                        if (it.eventId == MpvNativeBridge.MPV_EVENT_FILE_LOADED) loadedB2 = true
+                        if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause" && it.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                            currentPause = it.flagValue
+                        }
+                    },
+                    done = { reply402 && loadedB2 },
+                ),
+            )
+            println("[EXP-E2 per-file pause=no (from playing)] pauseAfterB=$currentPause | ${logE2.joinToString(" | ")}")
+            assertEquals(false, currentPause)
+        }
+
+        // E3: Separate setPropertyFlagAsync("pause", false) THEN loadFileAsync(B, "replace") (3 iterations)
+        withSession { session ->
+            val ev = MpvRawEvent()
+            assertEquals(EngineResult.Success(Unit), session.observeProperty(1L, "pause", MpvNativeBridge.MPV_FORMAT_FLAG))
+            assertEquals(EngineResult.Success(Unit), session.observeProperty(2L, "core-idle", MpvNativeBridge.MPV_FORMAT_FLAG))
+            var currentPause: Boolean? = null
+            assertTrue(
+                drainProperties(
+                    session,
+                    ev,
+                    5_000L,
+                    onEvent = {
+                        if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause" && it.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                            currentPause = it.flagValue
+                        }
+                    },
+                    done = { currentPause != null },
+                ),
+            )
+
+            repeat(3) { iter ->
+                val log = mutableListOf<String>()
+                val reqA = (iter * 100 + 1).toLong()
+                val reqPauseA = (iter * 100 + 2).toLong()
+                val reqUnpause = (iter * 100 + 3).toLong()
+                val reqB = (iter * 100 + 4).toLong()
+
+                assertEquals(EngineResult.Success(Unit), session.loadFileAsync(reqA, fileA.toString(), "replace"))
+                var entryA = -1L
+                var loadedA = false
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_START_FILE && it.hasEntryId) entryA = it.entryId
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_FILE_LOADED) loadedA = true
+                        },
+                        done = { loadedA && entryA > 0L },
+                    ),
+                )
+                assertEquals(EngineResult.Success(Unit), session.setPropertyFlagAsync(reqPauseA, "pause", true))
+                var pauseAReplied = false
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_SET_PROPERTY_REPLY && it.replyUserdata == reqPauseA) pauseAReplied = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause") currentPause = it.flagValue
+                        },
+                        done = { pauseAReplied && currentPause == true },
+                    ),
+                )
+
+                // Issue pause=false THEN loadfile B (back-to-back without waiting)
+                assertEquals(EngineResult.Success(Unit), session.setPropertyFlagAsync(reqUnpause, "pause", false))
+                assertEquals(EngineResult.Success(Unit), session.loadFileAsync(reqB, fileB.toString(), "replace"))
+                var endA = false
+                var unpauseReplied = false
+                var replyB = false
+                var loadedB = false
+                var pauseFalseBeforeEndA = false
+                var unpauseReplyBeforeEndA = false
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            log.add(formatEvent(it))
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_SET_PROPERTY_REPLY && it.replyUserdata == reqUnpause) {
+                                unpauseReplied = true
+                                if (!endA) unpauseReplyBeforeEndA = true
+                            }
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_COMMAND_REPLY && it.replyUserdata == reqB) replyB = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_END_FILE && it.hasEntryId && it.entryId == entryA) endA = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_FILE_LOADED) loadedB = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause" && it.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                                currentPause = it.flagValue
+                                if (!it.flagValue && !endA) pauseFalseBeforeEndA = true
+                            }
+                        },
+                        done = { unpauseReplied && replyB && endA && loadedB },
+                    ),
+                )
+                println(
+                    "[EXP-E3 pause=false THEN loadfile B iter=$iter] pauseFalseBeforeEndA=$pauseFalseBeforeEndA " +
+                        "unpauseReplyBeforeEndA=$unpauseReplyBeforeEndA pauseAfterB=$currentPause | ${log.joinToString(" | ")}",
+                )
+                assertEquals(false, currentPause)
+            }
+        }
+
+        // E4: loadFileAsync(B, "replace") THEN setPropertyFlagAsync("pause", false) (3 iterations)
+        withSession { session ->
+            val ev = MpvRawEvent()
+            assertEquals(EngineResult.Success(Unit), session.observeProperty(1L, "pause", MpvNativeBridge.MPV_FORMAT_FLAG))
+            var currentPause: Boolean? = null
+            assertTrue(
+                drainProperties(
+                    session,
+                    ev,
+                    5_000L,
+                    onEvent = {
+                        if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause" && it.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                            currentPause = it.flagValue
+                        }
+                    },
+                    done = { currentPause != null },
+                ),
+            )
+
+            repeat(3) { iter ->
+                val log = mutableListOf<String>()
+                val reqA = (iter * 100 + 1).toLong()
+                val reqPauseA = (iter * 100 + 2).toLong()
+                val reqB = (iter * 100 + 3).toLong()
+                val reqUnpause = (iter * 100 + 4).toLong()
+
+                assertEquals(EngineResult.Success(Unit), session.loadFileAsync(reqA, fileA.toString(), "replace"))
+                var entryA = -1L
+                var loadedA = false
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_START_FILE && it.hasEntryId) entryA = it.entryId
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_FILE_LOADED) loadedA = true
+                        },
+                        done = { loadedA && entryA > 0L },
+                    ),
+                )
+                assertEquals(EngineResult.Success(Unit), session.setPropertyFlagAsync(reqPauseA, "pause", true))
+                var pauseAReplied = false
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_SET_PROPERTY_REPLY && it.replyUserdata == reqPauseA) pauseAReplied = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause") currentPause = it.flagValue
+                        },
+                        done = { pauseAReplied && currentPause == true },
+                    ),
+                )
+
+                // Issue loadfile B THEN pause=false (back-to-back without waiting)
+                assertEquals(EngineResult.Success(Unit), session.loadFileAsync(reqB, fileB.toString(), "replace"))
+                assertEquals(EngineResult.Success(Unit), session.setPropertyFlagAsync(reqUnpause, "pause", false))
+                var endA = false
+                var unpauseReplied = false
+                var replyB = false
+                var loadedB = false
+                var pauseFalseBeforeEndA = false
+                var unpauseReplyBeforeEndA = false
+                assertTrue(
+                    drainProperties(
+                        session,
+                        ev,
+                        5_000L,
+                        onEvent = {
+                            log.add(formatEvent(it))
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_COMMAND_REPLY && it.replyUserdata == reqB) replyB = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_SET_PROPERTY_REPLY && it.replyUserdata == reqUnpause) {
+                                unpauseReplied = true
+                                if (!endA) unpauseReplyBeforeEndA = true
+                            }
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_END_FILE && it.hasEntryId && it.entryId == entryA) endA = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_FILE_LOADED) loadedB = true
+                            if (it.eventId == MpvNativeBridge.MPV_EVENT_PROPERTY_CHANGE && it.propertyName == "pause" && it.propertyFormat == MpvNativeBridge.MPV_FORMAT_FLAG) {
+                                currentPause = it.flagValue
+                                if (!it.flagValue && !endA) pauseFalseBeforeEndA = true
+                            }
+                        },
+                        done = { unpauseReplied && replyB && endA && loadedB },
+                    ),
+                )
+                println(
+                    "[EXP-E4 loadfile B THEN pause=false iter=$iter] pauseFalseBeforeEndA=$pauseFalseBeforeEndA " +
+                        "unpauseReplyBeforeEndA=$unpauseReplyBeforeEndA pauseAfterB=$currentPause | ${log.joinToString(" | ")}",
+                )
+                assertEquals(false, currentPause)
+            }
+        }
+    }
 }
